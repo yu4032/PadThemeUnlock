@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">平板主题商店解锁</string>
+    <string name="xposed_description">为小米 HyperOS / MIUI Pad 的主题壁纸 (com.android.thememanager) 解锁完整手机版分类与功能入口（libxposed API 102）</string>
+</resources>
