@@ -15,8 +15,8 @@ android {
         applicationId = "com.hellovoid.padthemeunlock"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "2.0.1"
+        versionCode = 1
+        versionName = "1.0.0"
     }
 
     val keystorePath = System.getenv("KEYSTORE_PATH")
