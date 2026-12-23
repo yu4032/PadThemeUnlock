@@ -124,6 +124,15 @@ object PropertySpoofer {
     }
 
     /**
+     * Whether the ApplicationInfo of [packageName] should be given `supportPaidWidget=true`
+     * meta-data so the Theme Store widget tab is not hidden on tablets.
+     */
+    fun needsWidgetMetaPatch(packageName: String?): Boolean {
+        return packageName != null &&
+            packageName in com.hellovoid.padthemeunlock.config.ModuleConfig.WIDGET_HOST_PACKAGES
+    }
+
+    /**
      * Returns the spoofed string value for miui.util.FeatureParser.getString,
      * or null to keep the original.
      */

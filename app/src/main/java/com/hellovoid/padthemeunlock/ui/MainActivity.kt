@@ -93,7 +93,9 @@ private fun PadThemeUnlockScreen() {
 
     var enabled by remember { mutableStateOf(true) }
     var spoofDevice by remember { mutableStateOf(true) }
+    var spoofAssistant by remember { mutableStateOf(false) }
     var verboseLog by remember { mutableStateOf(false) }
+    var unlockWidgets by remember { mutableStateOf(true) }
     var selectedPresetIndex by remember { mutableStateOf(0) }
     var deviceInput by remember { mutableStateOf(ModuleConfig.DEFAULT_DEVICE) }
     var modelInput by remember { mutableStateOf(ModuleConfig.DEFAULT_MODEL) }
@@ -107,7 +109,9 @@ private fun PadThemeUnlockScreen() {
 
         enabled = sp.getBoolean(ModuleConfig.KEY_ENABLED, true)
         spoofDevice = sp.getBoolean(ModuleConfig.KEY_SPOOF_DEVICE, true)
+        spoofAssistant = sp.getBoolean(ModuleConfig.KEY_SPOOF_ASSISTANT, false)
         verboseLog = sp.getBoolean(ModuleConfig.KEY_VERBOSE_LOG, false)
+        unlockWidgets = sp.getBoolean(ModuleConfig.KEY_UNLOCK_WIDGETS, true)
 
         val savedPresetId = sp.getString(ModuleConfig.KEY_PRESET_ID, ModuleConfig.DEFAULT_PRESET_ID)
         val idx = ModuleConfig.DEVICE_PRESETS.indexOfFirst { it.id == savedPresetId }.coerceAtLeast(0)
@@ -131,6 +135,8 @@ private fun PadThemeUnlockScreen() {
 
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val hasTargetScope = ModuleConfig.TARGET_PACKAGE in scopeList
+    val hasAssistantScope = ModuleConfig.ASSISTANT_PACKAGE in scopeList
+    val canEditDevice = spoofDevice || spoofAssistant
 
     Scaffold(
         topBar = {
@@ -172,7 +178,7 @@ private fun PadThemeUnlockScreen() {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     SwitchPreference(
                         title = "启用解锁总开关",
-                        summary = "仅作用于主题壁纸进程，不影响系统平板模式",
+                        summary = "控制主题壁纸和智能助理的模块功能",
                         checked = enabled,
                         onCheckedChange = { checked ->
                             enabled = checked
@@ -181,12 +187,36 @@ private fun PadThemeUnlockScreen() {
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SwitchPreference(
-                        title = "伪装云端手机机型参数",
+                        title = "主题壁纸机型伪装",
                         summary = "将 DEVICE / MODEL / mod_device 伪装为手机（保留 _global 等后缀）",
                         checked = spoofDevice,
                         onCheckedChange = { checked ->
                             spoofDevice = checked
                             prefs?.edit()?.putBoolean(ModuleConfig.KEY_SPOOF_DEVICE, checked)?.apply()
+                        },
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    SwitchPreference(
+                        title = "智能助理机型伪装",
+                        summary = if (hasAssistantScope) {
+                            "请求使用下方机型预设，保留平板界面。重启智能助理后生效"
+                        } else {
+                            "需在 LSPosed 模块作用域勾选智能助理"
+                        },
+                        checked = spoofAssistant,
+                        onCheckedChange = { checked ->
+                            spoofAssistant = checked
+                            prefs?.edit()?.putBoolean(ModuleConfig.KEY_SPOOF_ASSISTANT, checked)?.apply()
+                        },
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    SwitchPreference(
+                        title = "开放「小部件」分类",
+                        summary = "让主题壁纸识别桌面小部件能力（需桌面支持付费小部件，生效需强停主题壁纸）",
+                        checked = unlockWidgets,
+                        onCheckedChange = { checked ->
+                            unlockWidgets = checked
+                            prefs?.edit()?.putBoolean(ModuleConfig.KEY_UNLOCK_WIDGETS, checked)?.apply()
                         },
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
@@ -211,7 +241,7 @@ private fun PadThemeUnlockScreen() {
                         summary = "切换后自动保存（自定义机型需点击下方保存按钮）",
                         items = ModuleConfig.DEVICE_PRESETS.map { it.label },
                         selectedIndex = selectedPresetIndex,
-                        enabled = spoofDevice,
+                        enabled = canEditDevice,
                         onSelectedIndexChange = { index ->
                             selectedPresetIndex = index
                             val preset = ModuleConfig.DEVICE_PRESETS[index]
@@ -226,7 +256,7 @@ private fun PadThemeUnlockScreen() {
                                     putString(ModuleConfig.KEY_CUSTOM_MARKET_NAME, preset.marketName)
                                     apply()
                                 }
-                                showToast(context, "已切换为 ${preset.marketName}，重启主题壁纸生效")
+                                showToast(context, "已切换为 ${preset.marketName}，重启对应应用后生效")
                             }
                         },
                     )
@@ -243,7 +273,7 @@ private fun PadThemeUnlockScreen() {
                             value = deviceInput,
                             onValueChange = { deviceInput = it },
                             label = "DEVICE 代号",
-                            enabled = spoofDevice,
+                            enabled = canEditDevice,
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -251,7 +281,7 @@ private fun PadThemeUnlockScreen() {
                             value = modelInput,
                             onValueChange = { modelInput = it },
                             label = "MODEL 型号",
-                            enabled = spoofDevice,
+                            enabled = canEditDevice,
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -259,14 +289,14 @@ private fun PadThemeUnlockScreen() {
                             value = marketNameInput,
                             onValueChange = { marketNameInput = it },
                             label = "MARKETNAME 名称",
-                            enabled = spoofDevice,
+                            enabled = canEditDevice,
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         TextButton(
                             text = "保存机型配置",
                             colors = ButtonDefaults.textButtonColorsPrimary(),
-                            enabled = spoofDevice,
+                            enabled = canEditDevice,
                             modifier = Modifier.fillMaxWidth(),
                             onClick = {
                                 val dev = deviceInput.trim()
@@ -300,7 +330,7 @@ private fun PadThemeUnlockScreen() {
                                     apply()
                                 }
                                 val tip = if (isRemotePrefs) {
-                                    "已保存至 RemotePreferences，强行停止主题壁纸后生效"
+                                    "已保存至 RemotePreferences，强行停止对应应用后生效"
                                 } else {
                                     "已保存至本地（服务未连接，请先在 LSPosed 中启用模块）"
                                 }
@@ -337,8 +367,8 @@ private fun PadThemeUnlockScreen() {
                     insideMargin = PaddingValues(16.dp),
                 ) {
                     Text(
-                        text = "1. 本模块基于 libxposed API 102（支持 API 101+），作用域仅需勾选「主题壁纸 (com.android.thememanager)」。\n" +
-                            "2. 修改选项或伪装机型后，请强行停止「主题壁纸」并清除缓存后重开（分类未刷新可清除全部数据）。\n" +
+                        text = "1. 本模块基于 libxposed API 102（支持 API 101+），按需勾选「主题壁纸」和「智能助理」作用域。\n" +
+                            "2. 修改选项或伪装机型后，请强行停止对应应用后重开。\n" +
                             "3. 已自动拦截 ro.miui.support.system.app.uninstall.v2，避免平板未预装壳应用时跳转 Play 商店。\n" +
                             "4. 本模块仅解锁平板/手机形态差异导致的分类与入口，不含任何付费/DRM 校验绕过。\n" +
                             "5. 当前版本：v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",

@@ -78,6 +78,13 @@ class PropertySpooferTest {
     }
 
     @Test
+    fun widgetMetaPatch_onlyTargetsWidgetHost() {
+        assertEquals(true, PropertySpoofer.needsWidgetMetaPatch("com.miui.personalassistant"))
+        assertEquals(false, PropertySpoofer.needsWidgetMetaPatch("com.miui.home"))
+        assertEquals(false, PropertySpoofer.needsWidgetMetaPatch(null))
+    }
+
+    @Test
     fun spoofFeatureParserMethods() {
         assertEquals(false, PropertySpoofer.spoofFeatureBoolean("is_pad"))
         assertEquals(false, PropertySpoofer.spoofFeatureBoolean("is_tablet"))

@@ -1,21 +1,28 @@
 package com.hellovoid.padthemeunlock.xposed
 
+import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.os.Build
+import android.os.Bundle
 import android.util.Log
 import com.hellovoid.padthemeunlock.config.HookSettings
 import com.hellovoid.padthemeunlock.config.ModuleConfig
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
+import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONObject
+import org.luckypray.dexkit.DexKitBridge
 
 class HookEntry : XposedModule() {
 
     companion object {
         private const val TAG = "PadThemeUnlock"
         private val installedForTarget = AtomicBoolean(false)
+        private val installedForAssistant = AtomicBoolean(false)
         private val installedDeviceHelper = AtomicBoolean(false)
         private val loggedVerification = AtomicBoolean(false)
     }
@@ -25,10 +32,7 @@ class HookEntry : XposedModule() {
         if (!installedForTarget.compareAndSet(false, true)) return
 
         val settings = loadSettings()
-        if (!settings.enabled) {
-            log(Log.INFO, TAG, "disabled by user settings, skipping hooks")
-            return
-        }
+        if (!settings.enabled) return
 
         log(
             Log.INFO,
@@ -54,15 +58,117 @@ class HookEntry : XposedModule() {
         // 5. Hook android.pc.MiuiPcManager to disable PC-mode detection on tablets.
         hookMiuiPcManager(classLoader, settings)
 
-        // 6. Log one-shot verification once Application.onCreate completes.
+        // 6. Expose widget (paid widgets) tab by satisfying the host-package capability check.
+        if (settings.unlockWidgets) {
+            hookWidgetSupport(settings)
+        }
+
+        // 7. Log one-shot verification once Application.onCreate completes.
         hookApplicationVerification(classLoader)
     }
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
+        if (param.packageName == ModuleConfig.ASSISTANT_PACKAGE) {
+            if (!installedForAssistant.compareAndSet(false, true)) return
+            val settings = loadSettings()
+            if (!settings.enabled) return
+            hookAssistantPickerLayout(param.classLoader, settings)
+            runCatching { hookAssistantMamlEditorLayout(param.classLoader) }.onFailure {
+                logVerbose(settings, "assistant editor layout hook unavailable: ${it.javaClass.simpleName}")
+            }
+            hookParsedAssistantMethods(param.classLoader, settings)
+            return
+        }
         if (param.packageName != ModuleConfig.TARGET_PACKAGE) return
         val settings = loadSettings()
         if (!settings.enabled) return
         hookMiuixDeviceHelper(param.classLoader, settings)
+    }
+
+    private fun hookAssistantPickerLayout(classLoader: ClassLoader, settings: HookSettings) {
+        runCatching {
+            val picker = classLoader.loadClass(
+                "com.miui.personalassistant.picker.business.home.pages.PickerHomeActivity",
+            )
+            val onCreate = picker.getDeclaredMethod("onCreate", Bundle::class.java)
+            hook(onCreate).intercept { chain ->
+                val result = chain.proceed()
+                fitAssistantPickerToNavigation(chain.thisObject as Activity)
+                result
+            }
+        }.onFailure {
+            logVerbose(settings, "assistant picker layout hook unavailable: ${it.javaClass.simpleName}")
+        }
+    }
+
+    private fun hookParsedAssistantMethods(classLoader: ClassLoader, settings: HookSettings) {
+        runCatching {
+            System.loadLibrary("dexkit")
+            DexKitBridge.create(classLoader, false).use { dex ->
+                val resolver = AssistantDexResolver(dex, classLoader)
+                installAssistantHook("editor widget loader") {
+                    val loadEditorWidget = resolver.editorWidgetLoader()
+                    hookAssistantMamlEditor(classLoader, loadEditorWidget)
+                    loadEditorWidget.toString()
+                }
+                if (settings.spoofAssistant) {
+                    installAssistantHook("request environment") {
+                        val buildSignal = resolver.environment()
+                        hookAssistantEnvironment(buildSignal, settings)
+                        buildSignal.toString()
+                    }
+                    installAssistantHook("widget host capability") {
+                        val (checkHosts, isPhone) = resolver.widgetHostCapability()
+                        hookAssistantWidgetHostCapability(checkHosts, isPhone)
+                        "$checkHosts -> $isPhone"
+                    }
+                }
+            }
+        }.onFailure {
+            log(Log.WARN, TAG, "assistant DEX parsing unavailable", it)
+        }
+    }
+
+    private fun installAssistantHook(label: String, install: () -> String) {
+        runCatching(install).onSuccess { target ->
+            log(Log.INFO, TAG, "assistant DEX resolved $label: $target")
+        }.onFailure {
+            log(Log.WARN, TAG, "assistant $label hook unavailable: ${it.message}")
+        }
+    }
+
+    private fun hookAssistantEnvironment(buildSignal: Method, settings: HookSettings) {
+        val loggedSignal = AtomicBoolean(false)
+        hook(buildSignal).intercept { chain ->
+            val signal = chain.proceed() as? JSONObject ?: return@intercept null
+            val terminal = signal.optString("terminal")
+            if (terminal == "pad" && signal.has("phoneDevice") && signal.has("phoneModel")) {
+                signal.put("terminal", "phone")
+                signal.put("phoneDevice", settings.device)
+                signal.put("phoneModel", settings.model)
+                if (loggedSignal.compareAndSet(false, true)) {
+                    log(Log.INFO, TAG, "assistant environment: terminal=$terminal -> phone, " +
+                        "device=${settings.device}, model=${settings.model}, Build.DEVICE=${Build.DEVICE}")
+                }
+            }
+            signal
+        }
+    }
+
+    private fun hookAssistantWidgetHostCapability(checkHosts: Method, isPhone: Method) {
+        val checkingHosts = ThreadLocal<Boolean>()
+        hook(isPhone).intercept { chain ->
+            if (checkingHosts.get() == true) true else chain.proceed()
+        }
+        hook(checkHosts).intercept { chain ->
+            val alreadyChecking = checkingHosts.get() == true
+            checkingHosts.set(true)
+            try {
+                chain.proceed()
+            } finally {
+                if (!alreadyChecking) checkingHosts.remove()
+            }
+        }
     }
 
     private fun loadSettings(): HookSettings {
@@ -94,10 +200,12 @@ class HookEntry : XposedModule() {
             HookSettings(
                 enabled = prefs.getBoolean(ModuleConfig.KEY_ENABLED, true),
                 spoofDevice = prefs.getBoolean(ModuleConfig.KEY_SPOOF_DEVICE, true),
+                spoofAssistant = prefs.getBoolean(ModuleConfig.KEY_SPOOF_ASSISTANT, false),
                 presetId = preset.id,
                 device = device,
                 model = model,
                 marketName = marketName,
+                unlockWidgets = prefs.getBoolean(ModuleConfig.KEY_UNLOCK_WIDGETS, true),
                 verboseLog = prefs.getBoolean(ModuleConfig.KEY_VERBOSE_LOG, false),
             )
         }.getOrElse {
@@ -263,6 +371,40 @@ class HookEntry : XposedModule() {
             }
         }.onFailure {
             log(Log.ERROR, TAG, "hookMiuiPcManager failed", it)
+        }
+    }
+
+    /**
+     * Theme Store only shows widgets when every host package (com.miui.personalassistant, com.miui.home)
+     * declares `supportPaidWidget=true` in its ApplicationInfo meta-data. Pad builds of the host lack it,
+     * so inject it into the ApplicationInfo returned to the Theme Store process only.
+     * Hooked on framework API (name-stable), not on obfuscated app methods.
+     */
+    private fun hookWidgetSupport(settings: HookSettings) {
+        runCatching {
+            val apm = Class.forName("android.app.ApplicationPackageManager")
+            val targets = apm.declaredMethods.filter {
+                it.name == "getApplicationInfo" &&
+                    it.parameterCount == 2 &&
+                    it.parameterTypes[0] == String::class.java
+            }
+            for (method in targets) {
+                hook(method).intercept { chain ->
+                    val result = chain.proceed()
+                    val pkg = chain.getArg(0) as? String
+                    if (result is ApplicationInfo && PropertySpoofer.needsWidgetMetaPatch(pkg)) {
+                        val meta = result.metaData ?: Bundle().also { result.metaData = it }
+                        if (!meta.getBoolean("supportPaidWidget")) {
+                            meta.putBoolean("supportPaidWidget", true)
+                            logVerbose(settings, "ApplicationInfo($pkg).supportPaidWidget -> true")
+                        }
+                    }
+                    result
+                }
+            }
+            logVerbose(settings, "hooked ApplicationPackageManager.getApplicationInfo x${targets.size}")
+        }.onFailure {
+            log(Log.ERROR, TAG, "hookWidgetSupport failed", it)
         }
     }
 

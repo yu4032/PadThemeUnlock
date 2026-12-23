@@ -2,7 +2,7 @@
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-一个基于 **libxposed API 102** 与 **miuix Compose** 的 LSPosed 模块，仅作用于小米主题壁纸 (`com.android.thememanager`)进程，用于解锁平板主题壁纸中被屏蔽的完整分类与功能入口（主题、字体、图标、锁屏、混搭等）。
+一个基于 **libxposed API 102** 与 **miuix Compose** 的 LSPosed 模块，可在小米平板上启用主题壁纸（`com.android.thememanager`）的完整分类与功能入口，并适配智能助理（`com.miui.personalassistant`）的小部件选择器和编辑页。
 
 <img width="3008" height="1880" alt="Screenshot_2026-12-23-14-13-35-534_com android thememanager" src="https://github.com/user-attachments/assets/df481c5b-4311-4cb9-9f5c-f8521f862536" />
 
@@ -12,6 +12,7 @@
 2. 打开 **LSPosed 管理器** → 模块 → 启用「平板主题商店解锁」（作用域 `com.android.thememanager`）。
 3. 打开模块界面，确认显示「模块已激活」与「RemotePreferences 已就绪」。
 4. 按需切换伪装机型或调试日志开关后，强行停止「主题壁纸」并清除缓存后重开。
+5. 如需适配智能助理，在 LSPosed 中勾选智能助理作用域，开启模块里的「智能助理机型伪装」，然后强行停止并重新打开智能助理。两款应用共用机型预设。智能助理已在手机版 `25.41.91.00` 上验证。
 
 ## 核心 Hook 节点
 
@@ -25,6 +26,8 @@
 4. `miui.util.FeatureParser`：`is_pad` / `is_tablet` / `support_pad_mode` 返回 `false`，`device_type` 返回 `"phone"`。
 5. `android.pc.MiuiPcManager`：`supportPcMode()` / `isOnPcMode()` 返回 `false`。
 6. `miuix.os.DeviceHelper`（`onPackageReady` 按签名 `(Context) -> Int` 匹配）：返回值 `2`（平板）重写为 `1`（手机）。
+
+智能助理的混淆方法由 DexKit 扫描当前安装包的 DEX，按字符串、签名及调用关系匹配。只有匹配结果唯一时才安装对应 Hook。界面入口和控件仍按稳定的类名及资源名定位。
 
 ## 构建方法
 
