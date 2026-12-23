@@ -2,13 +2,13 @@
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-一个基于 **libxposed API 102** 与 **miuix Compose** 的 LSPosed 模块，仅作用于小米主题壁纸 (`com.android.thememanager`)进程，用于解锁平板版主题壁纸中被屏蔽的完整分类与功能入口（主题、字体、图标、锁屏、混搭等）。
+一个基于 **libxposed API 102** 与 **miuix Compose** 的 LSPosed 模块，仅作用于小米主题壁纸 (`com.android.thememanager`)进程，用于解锁平板主题壁纸中被屏蔽的完整分类与功能入口（主题、字体、图标、锁屏、混搭等）。
 
 <img width="3008" height="1880" alt="Screenshot_2026-12-23-14-13-35-534_com android thememanager" src="https://github.com/user-attachments/assets/df481c5b-4311-4cb9-9f5c-f8521f862536" />
 
 ## 安装与使用
 
-1. 安装 `app-release.apk`（设备预装精简版平板主题商店 `MIUIThemeManagerPad`，需自行安装手机版 `com.android.thememanager`）。
+1. 安装最新发布 `app-release.apk`（平板预装精简版平板主题商店 `MIUIThemeManagerPad`，需自行安装手机版 `com.android.thememanager`）。
 2. 打开 **LSPosed 管理器** → 模块 → 启用「平板主题商店解锁」（作用域 `com.android.thememanager`）。
 3. 打开模块界面，确认显示「模块已激活」与「RemotePreferences 已就绪」。
 4. 按需切换伪装机型或调试日志开关后，强行停止「主题壁纸」并清除缓存后重开。
