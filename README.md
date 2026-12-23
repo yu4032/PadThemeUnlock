@@ -6,7 +6,7 @@
 
 <img width="3008" height="1880" alt="Screenshot_2026-12-23-14-13-35-534_com android thememanager" src="https://github.com/user-attachments/assets/df481c5b-4311-4cb9-9f5c-f8521f862536" />
 
-## 核心 Hook 节点（在 `11.6.7.0` / `versionCode=11670` 验证）
+## 核心 Hook 节点
 
 1. `android.os.SystemProperties`：
    - `ro.build.characteristics`（移除 `tablet` 标记）
