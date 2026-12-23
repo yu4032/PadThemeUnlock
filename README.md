@@ -2,19 +2,9 @@
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-一个基于 **libxposed API 102** 与 **miuix Compose** 的现代 LSPosed 模块（包名：`com.hellovoid.padthemeunlock`），仅作用于小米「主题壁纸 (`com.android.thememanager`)」进程，用于解锁平板版中被屏蔽的手机版完整分类与功能入口（完整主题、字体、图标、锁屏、混搭等），**不影响系统全局平板模式**。
+一个基于 **libxposed API 102** 与 **miuix Compose** 的 LSPosed 模块，仅作用于小米主题壁纸 (`com.android.thememanager`)进程，用于解锁平板版中被屏蔽的手机版完整分类与功能入口（完整主题、字体、图标、锁屏、混搭等。
 
-## 特性
-
-- **libxposed API 102**（兼容 API 101+）：使用 `META-INF/xposed/*` 静态作用域声明与 `RemotePreferences` 远程配置同步。
-- **miuix Compose 原生界面**：基于 `top.yukonga.miuix.kmp:miuix-ui` / `miuix-preference` 构建，原生匹配 HyperOS 风格与深浅色自适应。
-- **R8 压缩与抗混淆 Hook**：
-  - Release 构建启用 `isMinifyEnabled = true` 与 `isShrinkResources = true`，通过 `-adaptresourcefilecontents META-INF/xposed/java_init.list` 与定向 ProGuard 规则保留入口及 `libxposed:service` 组件。
-  - 目标侧优先拦截稳定系统/框架根节点（`SystemProperties`、`miui.os.Build`、`android.os.Build`、`FeatureParser`、`MiuiPcManager`），并对 `miuix.os.DeviceHelper` 采用 **方法签名匹配 `(Context) -> Int`** 绕过不同版本的方法名混淆。
-- **解决平板跳转 Play 商店问题**：自动拦截 `ro.miui.support.system.app.uninstall.v2`，避免未预装 `com.miui.themestore` 壳应用的平板在设置点击主题入口时跳转应用商店并提示“找不到该内容”。
-- **精简聚焦**：不包含大部分平板硬件不支持的大图标 / AOD 强制解锁选项。
-
-## 核心 Hook 节点（已在 `11.6.7.0` / `versionCode=11670` 验证）
+## 核心 Hook 节点（在 `11.6.7.0` / `versionCode=11670` 验证）
 
 1. `android.os.SystemProperties`：
    - `ro.build.characteristics`（移除 `tablet` 标记）
