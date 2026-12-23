@@ -26,17 +26,16 @@
 ```
 
 产物路径：`app/build/outputs/apk/release/app-release.apk`  
-> 如需使用自定义 Release 签名，可配置环境变量 `KEYSTORE_PATH`、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`；未配置时自动回退至 debug 签名以便本地/CI 直接安装测试。
 
 ## 安装与使用
 
-1. 安装 `app-release.apk`（若设备预装精简版平板主题商店 `MIUIThemeManagerPad`，需自行安装手机版 `com.android.thememanager`）。
+1. 安装 `app-release.apk`（设备预装精简版平板主题商店 `MIUIThemeManagerPad`，需自行安装手机版 `com.android.thememanager`）。
 2. 打开 **LSPosed 管理器** → 模块 → 启用「平板主题商店解锁」（作用域 `com.android.thememanager`）。
 3. 打开模块界面，确认显示「模块已激活」与「RemotePreferences 已就绪」。
 4. 按需切换伪装机型或调试日志开关后，强行停止「主题壁纸」并清除缓存后重开。
 
 ## 免责声明与开源协议
 
-- 本项目**仅用于个人设备的形态适配与学习研究**，与小米公司及其关联企业无任何隶属或合作关系。
-- 本项目**不包含**任何付费主题、字体或 DRM / 授权校验绕过逻辑，也**不分发、不提供**任何第三方专有 APK 文件。
+- 本项目**仅用于个人学习研究**，与小米公司及其关联企业无任何隶属或合作关系。
+- 本项目**不包含**任何付费主题、字体或 DRM / 授权校验绕过逻辑。
 - 本项目基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源。
