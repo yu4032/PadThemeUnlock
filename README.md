@@ -4,6 +4,8 @@
 
 一个基于 **libxposed API 102** 与 **miuix Compose** 的 LSPosed 模块，仅作用于小米主题壁纸 (`com.android.thememanager`)进程，用于解锁平板版中被屏蔽的手机版完整分类与功能入口（完整主题、字体、图标、锁屏、混搭等。
 
+<img width="3008" height="1880" alt="Screenshot_2026-12-23-14-13-35-534_com android thememanager" src="https://github.com/user-attachments/assets/df481c5b-4311-4cb9-9f5c-f8521f862536" />
+
 ## 核心 Hook 节点（在 `11.6.7.0` / `versionCode=11670` 验证）
 
 1. `android.os.SystemProperties`：
