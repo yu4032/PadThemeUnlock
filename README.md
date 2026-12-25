@@ -12,7 +12,7 @@
 2. 打开 **LSPosed 管理器** → 模块 → 启用「平板主题商店解锁」，推荐全部勾选 `com.android.thememanager`、`com.miui.personalassistant`、`com.android.providers.downloads` 三个作用域，以避免小部件适配异常或资源下载失败。
 3. 打开模块界面，确认显示「模块已激活」与「RemotePreferences 已就绪」。
 4. 模块支持 LSPosed API 102 实时配置同步与自动热重载，修改开关、切换伪装机型或更新模块后会自动生效，无需手动重启应用（首次从不支持热重载的旧版本升级或首次勾选作用域时，需重启对应应用一次；已打开的缓存页面重新进入即可）。
-5. 智能助理小部件适配已在手机版 `25.41.91.00` 上验证。
+
 
 ## 核心 Hook 节点
 
@@ -27,11 +27,11 @@
 5. `android.pc.MiuiPcManager`：`supportPcMode()` / `isOnPcMode()` 返回 `false`。
 6. `miuix.os.DeviceHelper`（`onPackageReady` 按签名 `(Context) -> Int` 匹配）：返回值 `2`（平板）重写为 `1`（手机）。
 7. 壁纸缩略图兼容（`GlideUrl` 重写平板异常宽度 + `OkHttpStreamFetcher` 在 HTTP 5xx 时回退 `/download/` 原图）与桌面壁纸设置入口桥接（`WallpaperPickerBridgeActivity`）。
-8. 下载管理 `android.security.net.config.ManifestConfigSource` 资源 ID 错位修复（仅针对 `com.android.thememanager`，解决无损挂载命名空间不一致导致的下载失败 `491` / `300005`）。
+8. 下载管理 `android.security.net.config.ManifestConfigSource` 资源 ID 错位修复（解决无损挂载命名空间不一致导致的下载失败 `491` / `300005`）。
 9. 智能助理横屏/紧凑窗口小部件编辑页预览区高度自适应（`EditMamlActivity`），避免遮挡下方编辑区域。
-10. 主题壁纸横屏方向解锁（`OrientationFix`：仅在 `com.android.thememanager` 进程内通过 `UNSPECIFIED` 方向代理宿主路由与 `setRequestedOrientation` / `onCreate` 兜底消除竖屏锁死与闪竖屏），以及 API 102 实时配置同步与自动热重载（`HookRegistry`、`onHotReloading` / `onHotReloaded`、`RemotePreferences` 监听）。
+10. 主题壁纸横屏方向解锁（`OrientationFix`：在 `com.android.thememanager` 进程内通过 `UNSPECIFIED` 方向代理宿主路由与 `setRequestedOrientation` / `onCreate` 兜底消除竖屏锁死与闪竖屏），以及 API 102 实时配置同步与自动热重载（`HookRegistry`、`onHotReloading` / `onHotReloaded`、`RemotePreferences` 监听）。
 
-智能助理的混淆方法由 DexKit 扫描当前安装包的 DEX，按字符串、签名及调用关系匹配。只有匹配结果唯一时才安装对应 Hook。界面入口和控件仍按稳定的类名及资源名定位。
+智能助理的混淆方法由 DexKit 扫描当前安装包的 DEX，按字符串、签名及调用关系匹配。只有匹配结果唯一时才安装对应 Hook。界面入口和控件按稳定的类名及资源名定位。
 
 ## 构建方法
 
