@@ -30,39 +30,42 @@ class PropertySpooferTest {
     }
 
     @Test
-    fun spoofStringProperty_respectsSpoofDeviceFlagAndPassthrough() {
-        val spoofOn = HookSettings(
-            spoofDevice = true,
+    fun spoofStringProperty_respectsEnabledFlagAndPassthrough() {
+        val enabledSettings = HookSettings(
+            enabled = true,
             device = "houji",
             model = "23127PN0CC",
             marketName = "Xiaomi 14",
         )
-        val spoofOff = spoofOn.copy(spoofDevice = false)
+        val disabledSettings = enabledSettings.copy(enabled = false)
 
-        // Form-factor properties always spoofed regardless of spoofDevice
-        assertEquals("default", PropertySpoofer.spoofStringProperty("ro.build.characteristics", "tablet", spoofOff))
-        assertEquals("1", PropertySpoofer.spoofStringProperty("persist.sys.multi_display_type", "3", spoofOff))
-        assertEquals("0", PropertySpoofer.spoofStringProperty("persist.sys.muiltdisplay_type", "2", spoofOff))
-        assertEquals("false", PropertySpoofer.spoofStringProperty("ro.config.is_pad", "true", spoofOff))
-        assertEquals("false", PropertySpoofer.spoofStringProperty("ro.miui.pad", "true", spoofOff))
-        assertEquals("false", PropertySpoofer.spoofStringProperty("ro.miui.support.system.app.uninstall.v2", "true", spoofOff))
+        // Form-factor properties spoofed when enabled
+        assertEquals("default", PropertySpoofer.spoofStringProperty("ro.build.characteristics", "tablet", enabledSettings))
+        assertEquals("1", PropertySpoofer.spoofStringProperty("persist.sys.multi_display_type", "3", enabledSettings))
+        assertEquals("0", PropertySpoofer.spoofStringProperty("persist.sys.muiltdisplay_type", "2", enabledSettings))
+        assertEquals("false", PropertySpoofer.spoofStringProperty("ro.config.is_pad", "true", enabledSettings))
+        assertEquals("false", PropertySpoofer.spoofStringProperty("ro.miui.pad", "true", enabledSettings))
+        assertEquals("false", PropertySpoofer.spoofStringProperty("ro.miui.support.system.app.uninstall.v2", "true", enabledSettings))
 
-        // Device identity spoofed only when spoofDevice=true
-        assertEquals("houji", PropertySpoofer.spoofStringProperty("ro.product.device", "pipa", spoofOn))
-        assertEquals("houji", PropertySpoofer.spoofStringProperty("ro.product.name", "pipa", spoofOn))
-        assertEquals("houji_global", PropertySpoofer.spoofStringProperty("ro.product.mod_device", "pipa_global", spoofOn))
-        assertEquals("23127PN0CC", PropertySpoofer.spoofStringProperty("ro.product.model", "23043RP34C", spoofOn))
-        assertEquals("Xiaomi 14", PropertySpoofer.spoofStringProperty("ro.product.marketname", "Xiaomi Pad 6", spoofOn))
-        assertEquals("Xiaomi 14", PropertySpoofer.spoofStringProperty("ro.product.odm.marketname", "REDMI K Pad", spoofOn))
-        assertEquals("Xiaomi 14", PropertySpoofer.spoofStringProperty("ro.product.system_dlkm.marketname", "REDMI K Pad", spoofOn))
+        // Device identity spoofed when enabled
+        assertEquals("houji", PropertySpoofer.spoofStringProperty("ro.product.device", "pipa", enabledSettings))
+        assertEquals("houji", PropertySpoofer.spoofStringProperty("ro.product.name", "pipa", enabledSettings))
+        assertEquals("houji_global", PropertySpoofer.spoofStringProperty("ro.product.mod_device", "pipa_global", enabledSettings))
+        assertEquals("23127PN0CC", PropertySpoofer.spoofStringProperty("ro.product.model", "23043RP34C", enabledSettings))
+        assertEquals("Xiaomi 14", PropertySpoofer.spoofStringProperty("ro.product.marketname", "Xiaomi Pad 6", enabledSettings))
+        assertEquals("Xiaomi 14", PropertySpoofer.spoofStringProperty("ro.product.odm.marketname", "REDMI K Pad", enabledSettings))
+        assertEquals("Xiaomi 14", PropertySpoofer.spoofStringProperty("ro.product.system_dlkm.marketname", "REDMI K Pad", enabledSettings))
 
-        assertNull(PropertySpoofer.spoofStringProperty("ro.product.device", "pipa", spoofOff))
-        assertNull(PropertySpoofer.spoofStringProperty("ro.product.mod_device", "pipa_global", spoofOff))
-        assertNull(PropertySpoofer.spoofStringProperty("ro.product.model", "23043RP34C", spoofOff))
-        assertNull(PropertySpoofer.spoofStringProperty("ro.product.marketname", "Xiaomi Pad 6", spoofOff))
+        // Disabled mode passes through all properties untouched
+        assertNull(PropertySpoofer.spoofStringProperty("ro.build.characteristics", "tablet", disabledSettings))
+        assertNull(PropertySpoofer.spoofStringProperty("persist.sys.multi_display_type", "3", disabledSettings))
+        assertNull(PropertySpoofer.spoofStringProperty("ro.product.device", "pipa", disabledSettings))
+        assertNull(PropertySpoofer.spoofStringProperty("ro.product.mod_device", "pipa_global", disabledSettings))
+        assertNull(PropertySpoofer.spoofStringProperty("ro.product.model", "23043RP34C", disabledSettings))
+        assertNull(PropertySpoofer.spoofStringProperty("ro.product.marketname", "Xiaomi Pad 6", disabledSettings))
 
         // Unrelated properties pass through untouched
-        assertNull(PropertySpoofer.spoofStringProperty("ro.miui.ui.version.name", "V816", spoofOn))
+        assertNull(PropertySpoofer.spoofStringProperty("ro.miui.ui.version.name", "V816", enabledSettings))
     }
 
     @Test

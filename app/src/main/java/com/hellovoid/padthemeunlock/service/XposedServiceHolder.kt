@@ -52,20 +52,25 @@ object XposedServiceHolder {
         }
     }
 
-    fun requestTargetScope(onResult: (granted: Boolean, message: String) -> Unit) {
+    fun requestScopes(packages: List<String>, onResult: (granted: Boolean, message: String) -> Unit) {
         val current = _service.value
         if (current == null) {
             onResult(false, "Xposed 服务未连接")
             return
         }
+        val missing = packages.distinct().filterNot { it in _scopeList.value }
+        if (missing.isEmpty()) {
+            onResult(true, "所选作用域均已授权")
+            return
+        }
         runCatching {
             current.requestScope(
-                listOf(ModuleConfig.TARGET_PACKAGE),
+                missing,
                 object : XposedService.OnScopeEventListener {
                     override fun onScopeRequestApproved(approved: MutableList<String>) {
                         refreshScope()
-                        val ok = ModuleConfig.TARGET_PACKAGE in approved ||
-                            ModuleConfig.TARGET_PACKAGE in _scopeList.value
+                        val granted = approved.toSet() + _scopeList.value
+                        val ok = missing.all { it in granted }
                         onResult(ok, if (ok) "作用域已授权" else "作用域申请已响应")
                     }
 

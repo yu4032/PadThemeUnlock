@@ -10,13 +10,10 @@ data class DevicePreset(
 
 data class HookSettings(
     val enabled: Boolean = true,
-    val spoofDevice: Boolean = true,
-    val spoofAssistant: Boolean = false,
     val presetId: String = ModuleConfig.DEFAULT_PRESET_ID,
     val device: String = ModuleConfig.DEFAULT_DEVICE,
     val model: String = ModuleConfig.DEFAULT_MODEL,
     val marketName: String = ModuleConfig.DEFAULT_MARKET_NAME,
-    val unlockWidgets: Boolean = true,
     val verboseLog: Boolean = false,
 )
 
@@ -24,15 +21,13 @@ object ModuleConfig {
     const val PREFS_NAME = "pad_theme_unlocker_prefs"
     const val TARGET_PACKAGE = "com.android.thememanager"
     const val ASSISTANT_PACKAGE = "com.miui.personalassistant"
+    const val DOWNLOADS_PACKAGE = "com.android.providers.downloads"
 
     const val KEY_ENABLED = "enabled"
-    const val KEY_SPOOF_DEVICE = "spoof_device"
-    const val KEY_SPOOF_ASSISTANT = "spoof_assistant"
     const val KEY_PRESET_ID = "preset_id"
     const val KEY_CUSTOM_DEVICE = "custom_device"
     const val KEY_CUSTOM_MODEL = "custom_model"
     const val KEY_CUSTOM_MARKET_NAME = "custom_market_name"
-    const val KEY_UNLOCK_WIDGETS = "unlock_widgets"
     const val KEY_VERBOSE_LOG = "verbose_log"
 
     /** Host packages whose `supportPaidWidget` meta-data gates the widget tab in Theme Store. */

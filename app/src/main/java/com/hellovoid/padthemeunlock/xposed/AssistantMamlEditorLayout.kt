@@ -8,17 +8,71 @@ import android.view.View
 import io.github.libxposed.api.XposedModule
 import kotlin.math.roundToInt
 
+internal data class EditorPreviewLayout(
+    val scale: Float,
+    val frameHeight: Int,
+    val adjusted: Boolean,
+)
+
+internal fun computeEditorPreviewLayout(
+    landscape: Boolean,
+    originalFrameHeight: Int,
+    availableHeight: Int,
+    frameWidth: Int,
+    previewWidth: Int,
+    previewHeight: Int,
+    widgetRectWidth: Int,
+    widgetRectHeight: Int,
+    density: Float,
+): EditorPreviewLayout? {
+    if (originalFrameHeight <= 0 || availableHeight <= 0 || previewWidth <= 0 || previewHeight <= 0) {
+        return null
+    }
+    val previewPaddingPx = (16f * density).roundToInt().coerceAtLeast(0) * 2
+    val maxFrameHeight = (availableHeight * 0.50f).roundToInt().coerceAtLeast(previewPaddingPx + 1)
+    val shouldCompact = landscape || originalFrameHeight > maxFrameHeight
+    if (!shouldCompact) {
+        return EditorPreviewLayout(
+            scale = 1f,
+            frameHeight = originalFrameHeight,
+            adjusted = false,
+        )
+    }
+
+    val rectScale = if (widgetRectWidth > 0 && widgetRectHeight > 0) {
+        minOf(
+            widgetRectWidth.toFloat() / previewWidth,
+            widgetRectHeight.toFloat() / previewHeight,
+        )
+    } else {
+        1f
+    }
+    val innerMaxHeight = (maxFrameHeight - previewPaddingPx).coerceAtLeast(1)
+    val heightScale = innerMaxHeight.toFloat() / previewHeight
+    val widthScale = if (frameWidth > previewPaddingPx) {
+        (frameWidth - previewPaddingPx).toFloat() / previewWidth
+    } else {
+        1f
+    }
+    val scale = minOf(1f, rectScale, heightScale, widthScale).coerceAtLeast(0.1f)
+    val fittedHeight = (previewHeight * scale).roundToInt() + previewPaddingPx
+    val frameHeight = minOf(originalFrameHeight, maxFrameHeight, fittedHeight).coerceAtLeast(1)
+    return EditorPreviewLayout(
+        scale = scale,
+        frameHeight = frameHeight,
+        adjusted = true,
+    )
+}
+
 internal fun XposedModule.hookAssistantMamlEditorLayout(classLoader: ClassLoader) {
     val editor = classLoader.loadClass("com.miui.personalassistant.maml.edit.EditMamlActivity")
     val onCreate = editor.getDeclaredMethod("onCreate", Bundle::class.java)
-    val getWidgetRect = editor.getMethod("getRect")
+    val getWidgetRect = runCatching { editor.getMethod("getRect") }.getOrNull()
     hook(onCreate).intercept { chain ->
         val result = chain.proceed()
         val activity = chain.thisObject as Activity
-        val widgetRect = getWidgetRect.invoke(activity) as? Rect
-        if (widgetRect != null) {
-            fitLandscapeEditor(activity, Rect(widgetRect))
-        }
+        val widgetRect = runCatching { getWidgetRect?.invoke(activity) as? Rect }.getOrNull()
+        fitLandscapeEditor(activity, if (widgetRect != null) Rect(widgetRect) else Rect())
         result
     }
 }
@@ -55,23 +109,35 @@ private fun fitLandscapeEditor(activity: Activity, widgetRect: Rect) {
             content.layoutParams = contentParams
         }
 
+        val scrollParent = view("scrollViewParent")
+        val buttonBody = view("picker_edit_button_body")
+        val availableHeight = when {
+            scrollParent != null && scrollParent.bottom > frame.top -> scrollParent.bottom - frame.top
+            buttonBody != null && buttonBody.top > frame.top -> buttonBody.top - frame.top
+            else -> return@addOnGlobalLayoutListener
+        }
+
         val frameParams = frame.layoutParams
-        if (frameParams.height != adjustedFrameHeight) originalFrameHeight = frameParams.height
-        val scale = if (landscape && !widgetRect.isEmpty && preview.width > 0 && preview.height > 0) {
-            minOf(1f, widgetRect.width().toFloat() / preview.width, widgetRect.height().toFloat() / preview.height)
-        } else {
-            1f
+        if (frameParams.height != adjustedFrameHeight && frameParams.height > 0) {
+            originalFrameHeight = frameParams.height
         }
-        if (preview.scaleX != scale) preview.scaleX = scale
-        if (preview.scaleY != scale) preview.scaleY = scale
-        val height = if (scale < 1f && originalFrameHeight > 0) {
-            originalFrameHeight - (preview.height * (1f - scale)).roundToInt()
-        } else {
-            originalFrameHeight
-        }
-        adjustedFrameHeight = if (landscape) height else null
-        if (frameParams.height != height && height > 0) {
-            frameParams.height = height
+        val layout = computeEditorPreviewLayout(
+            landscape = landscape,
+            originalFrameHeight = originalFrameHeight,
+            availableHeight = availableHeight,
+            frameWidth = frame.width,
+            previewWidth = preview.width,
+            previewHeight = preview.height,
+            widgetRectWidth = widgetRect.width(),
+            widgetRectHeight = widgetRect.height(),
+            density = resources.displayMetrics.density,
+        ) ?: return@addOnGlobalLayoutListener
+
+        if (preview.scaleX != layout.scale) preview.scaleX = layout.scale
+        if (preview.scaleY != layout.scale) preview.scaleY = layout.scale
+        adjustedFrameHeight = if (layout.adjusted) layout.frameHeight else null
+        if (frameParams.height != layout.frameHeight) {
+            frameParams.height = layout.frameHeight
             frame.layoutParams = frameParams
         }
     }

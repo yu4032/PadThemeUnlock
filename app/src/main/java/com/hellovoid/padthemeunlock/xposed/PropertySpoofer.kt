@@ -81,15 +81,16 @@ object PropertySpoofer {
         original: String?,
         settings: HookSettings,
     ): String? {
+        if (!settings.enabled) return null
         return when (key) {
             PROP_CHARACTERISTICS -> rewriteCharacteristics(original)
             PROP_MULTI_DISPLAY_TYPE -> "1"
             PROP_MUILT_DISPLAY_TYPE -> "0"
             PROP_CONFIG_IS_PAD, PROP_MIUI_PAD, PROP_SYSTEM_APP_UNINSTALL_V2 -> "false"
-            PROP_MOD_DEVICE -> if (settings.spoofDevice) rewriteModDevice(original, settings.device) else null
-            in DEVICE_KEYS -> if (settings.spoofDevice) settings.device else null
-            in MODEL_KEYS -> if (settings.spoofDevice) settings.model else null
-            in MARKET_NAME_KEYS -> if (settings.spoofDevice) settings.marketName else null
+            PROP_MOD_DEVICE -> rewriteModDevice(original, settings.device)
+            in DEVICE_KEYS -> settings.device
+            in MODEL_KEYS -> settings.model
+            in MARKET_NAME_KEYS -> settings.marketName
             else -> null
         }
     }

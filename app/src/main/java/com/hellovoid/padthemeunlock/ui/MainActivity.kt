@@ -92,10 +92,7 @@ private fun PadThemeUnlockScreen() {
     var prefs by remember { mutableStateOf<SharedPreferences?>(null) }
 
     var enabled by remember { mutableStateOf(true) }
-    var spoofDevice by remember { mutableStateOf(true) }
-    var spoofAssistant by remember { mutableStateOf(false) }
     var verboseLog by remember { mutableStateOf(false) }
-    var unlockWidgets by remember { mutableStateOf(true) }
     var selectedPresetIndex by remember { mutableStateOf(0) }
     var deviceInput by remember { mutableStateOf(ModuleConfig.DEFAULT_DEVICE) }
     var modelInput by remember { mutableStateOf(ModuleConfig.DEFAULT_MODEL) }
@@ -108,10 +105,7 @@ private fun PadThemeUnlockScreen() {
         isRemotePrefs = remote
 
         enabled = sp.getBoolean(ModuleConfig.KEY_ENABLED, true)
-        spoofDevice = sp.getBoolean(ModuleConfig.KEY_SPOOF_DEVICE, true)
-        spoofAssistant = sp.getBoolean(ModuleConfig.KEY_SPOOF_ASSISTANT, false)
         verboseLog = sp.getBoolean(ModuleConfig.KEY_VERBOSE_LOG, false)
-        unlockWidgets = sp.getBoolean(ModuleConfig.KEY_UNLOCK_WIDGETS, true)
 
         val savedPresetId = sp.getString(ModuleConfig.KEY_PRESET_ID, ModuleConfig.DEFAULT_PRESET_ID)
         val idx = ModuleConfig.DEVICE_PRESETS.indexOfFirst { it.id == savedPresetId }.coerceAtLeast(0)
@@ -135,8 +129,8 @@ private fun PadThemeUnlockScreen() {
 
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val hasTargetScope = ModuleConfig.TARGET_PACKAGE in scopeList
+    val hasDownloadsScope = ModuleConfig.DOWNLOADS_PACKAGE in scopeList
     val hasAssistantScope = ModuleConfig.ASSISTANT_PACKAGE in scopeList
-    val canEditDevice = spoofDevice || spoofAssistant
 
     Scaffold(
         topBar = {
@@ -164,9 +158,11 @@ private fun PadThemeUnlockScreen() {
                     service = xposedService,
                     isRemotePrefs = isRemotePrefs,
                     hasTargetScope = hasTargetScope,
-                    onRequestScope = {
-                        XposedServiceHolder.requestTargetScope { _, msg ->
-                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    hasAssistantScope = hasAssistantScope,
+                    hasDownloadsScope = hasDownloadsScope,
+                    onRequestScopes = { packages ->
+                        XposedServiceHolder.requestScopes(packages) { _, msg ->
+                            showToast(context, msg)
                         }
                     },
                 )
@@ -178,45 +174,11 @@ private fun PadThemeUnlockScreen() {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     SwitchPreference(
                         title = "启用解锁总开关",
-                        summary = "控制主题壁纸和智能助理的模块功能",
+                        summary = "开启主题壁纸解锁与机型伪装（勾选智能助理/下载管理作用域后自动一并生效）",
                         checked = enabled,
                         onCheckedChange = { checked ->
                             enabled = checked
                             prefs?.edit()?.putBoolean(ModuleConfig.KEY_ENABLED, checked)?.apply()
-                        },
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                    SwitchPreference(
-                        title = "主题壁纸机型伪装",
-                        summary = "将 DEVICE / MODEL / mod_device 伪装为手机（保留 _global 等后缀）",
-                        checked = spoofDevice,
-                        onCheckedChange = { checked ->
-                            spoofDevice = checked
-                            prefs?.edit()?.putBoolean(ModuleConfig.KEY_SPOOF_DEVICE, checked)?.apply()
-                        },
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                    SwitchPreference(
-                        title = "智能助理机型伪装",
-                        summary = if (hasAssistantScope) {
-                            "请求使用下方机型预设，保留平板界面。重启智能助理后生效"
-                        } else {
-                            "需在 LSPosed 模块作用域勾选智能助理"
-                        },
-                        checked = spoofAssistant,
-                        onCheckedChange = { checked ->
-                            spoofAssistant = checked
-                            prefs?.edit()?.putBoolean(ModuleConfig.KEY_SPOOF_ASSISTANT, checked)?.apply()
-                        },
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                    SwitchPreference(
-                        title = "开放「小部件」分类",
-                        summary = "让主题壁纸识别桌面小部件能力（需桌面支持付费小部件，生效需强停主题壁纸）",
-                        checked = unlockWidgets,
-                        onCheckedChange = { checked ->
-                            unlockWidgets = checked
-                            prefs?.edit()?.putBoolean(ModuleConfig.KEY_UNLOCK_WIDGETS, checked)?.apply()
                         },
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
@@ -241,7 +203,7 @@ private fun PadThemeUnlockScreen() {
                         summary = "切换后自动保存（自定义机型需点击下方保存按钮）",
                         items = ModuleConfig.DEVICE_PRESETS.map { it.label },
                         selectedIndex = selectedPresetIndex,
-                        enabled = canEditDevice,
+                        enabled = enabled,
                         onSelectedIndexChange = { index ->
                             selectedPresetIndex = index
                             val preset = ModuleConfig.DEVICE_PRESETS[index]
@@ -273,7 +235,7 @@ private fun PadThemeUnlockScreen() {
                             value = deviceInput,
                             onValueChange = { deviceInput = it },
                             label = "DEVICE 代号",
-                            enabled = canEditDevice,
+                            enabled = enabled,
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -281,7 +243,7 @@ private fun PadThemeUnlockScreen() {
                             value = modelInput,
                             onValueChange = { modelInput = it },
                             label = "MODEL 型号",
-                            enabled = canEditDevice,
+                            enabled = enabled,
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -289,14 +251,14 @@ private fun PadThemeUnlockScreen() {
                             value = marketNameInput,
                             onValueChange = { marketNameInput = it },
                             label = "MARKETNAME 名称",
-                            enabled = canEditDevice,
+                            enabled = enabled,
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         TextButton(
                             text = "保存机型配置",
                             colors = ButtonDefaults.textButtonColorsPrimary(),
-                            enabled = canEditDevice,
+                            enabled = enabled,
                             modifier = Modifier.fillMaxWidth(),
                             onClick = {
                                 val dev = deviceInput.trim()
@@ -367,7 +329,7 @@ private fun PadThemeUnlockScreen() {
                     insideMargin = PaddingValues(16.dp),
                 ) {
                     Text(
-                        text = "1. 本模块基于 libxposed API 102（支持 API 101+），按需勾选「主题壁纸」和「智能助理」作用域。\n" +
+                        text = "1. 本模块基于 libxposed API 102（支持 API 101+），必需勾选「主题壁纸」，按需勾选「智能助理」（小部件适配）与「下载管理」（模块无损替换修复下载 300005）。\n" +
                             "2. 修改选项或伪装机型后，请强行停止对应应用后重开。\n" +
                             "3. 已自动拦截 ro.miui.support.system.app.uninstall.v2，避免平板未预装壳应用时跳转 Play 商店。\n" +
                             "4. 本模块仅解锁平板/手机形态差异导致的分类与入口，不含任何付费/DRM 校验绕过。\n" +
@@ -382,12 +344,21 @@ private fun PadThemeUnlockScreen() {
     }
 }
 
+private data class ScopeItem(
+    val packageName: String,
+    val label: String,
+    val granted: Boolean,
+    val required: Boolean,
+)
+
 @Composable
 private fun StatusCard(
     service: XposedService?,
     isRemotePrefs: Boolean,
     hasTargetScope: Boolean,
-    onRequestScope: () -> Unit,
+    hasAssistantScope: Boolean,
+    hasDownloadsScope: Boolean,
+    onRequestScopes: (List<String>) -> Unit,
 ) {
     val active = service != null
     val accent = if (active) Color(0xFF16A34A) else Color(0xFFDC2626)
@@ -401,10 +372,37 @@ private fun StatusCard(
     } else {
         "配置同步：本地回退模式（启用模块后自动切换为远程同步）"
     }
+    val scopes = listOf(
+        ScopeItem(
+            packageName = ModuleConfig.TARGET_PACKAGE,
+            label = "主题壁纸",
+            granted = hasTargetScope,
+            required = true,
+        ),
+        ScopeItem(
+            packageName = ModuleConfig.ASSISTANT_PACKAGE,
+            label = "智能助理",
+            granted = hasAssistantScope,
+            required = false,
+        ),
+        ScopeItem(
+            packageName = ModuleConfig.DOWNLOADS_PACKAGE,
+            label = "下载管理",
+            granted = hasDownloadsScope,
+            required = false,
+        ),
+    )
+    val grantedScopes = scopes.filter { it.granted }
+    val missingScopes = scopes.filterNot { it.granted }
     val scopeText = when {
         service == null -> "作用域：等待框架连接"
-        hasTargetScope -> "作用域：${ModuleConfig.TARGET_PACKAGE} 已授权"
-        else -> "作用域：尚未勾选 ${ModuleConfig.TARGET_PACKAGE}"
+        missingScopes.isEmpty() -> "作用域：${scopes.joinToString("、") { it.label }}已授权"
+        grantedScopes.isEmpty() -> "作用域：${scopes.joinToString("、") { it.label }}未勾选"
+        else -> {
+            val grantedLabels = grantedScopes.joinToString("、") { it.label }
+            val missingLabels = missingScopes.joinToString("、") { it.label }
+            "作用域：${grantedLabels}已授权 · ${missingLabels}未勾选"
+        }
     }
 
     Card(
@@ -443,15 +441,30 @@ private fun StatusCard(
         Text(
             text = scopeText,
             fontSize = 12.sp,
-            color = if (hasTargetScope) Color(0xFF16A34A) else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            color = when {
+                service == null -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+                missingScopes.isEmpty() -> Color(0xFF16A34A)
+                !hasTargetScope -> Color(0xFFDC2626)
+                else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+            },
         )
-        if (service != null && !hasTargetScope) {
+        if (service != null && missingScopes.isNotEmpty()) {
             Spacer(modifier = Modifier.height(12.dp))
+            val needsAttention = missingScopes.any { it.required }
+            val buttonText = if (missingScopes.size == 1) {
+                "一键补充「${missingScopes.first().label}」作用域"
+            } else {
+                "一键申请未勾选作用域"
+            }
             TextButton(
-                text = "一键申请主题壁纸作用域",
-                colors = ButtonDefaults.textButtonColorsPrimary(),
+                text = buttonText,
+                colors = if (needsAttention) {
+                    ButtonDefaults.textButtonColorsPrimary()
+                } else {
+                    ButtonDefaults.textButtonColors()
+                },
                 modifier = Modifier.fillMaxWidth(),
-                onClick = onRequestScope,
+                onClick = { onRequestScopes(missingScopes.map { it.packageName }) },
             )
         }
     }

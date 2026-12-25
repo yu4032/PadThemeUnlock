@@ -23,11 +23,21 @@ class HookEntry : XposedModule() {
         private const val TAG = "PadThemeUnlock"
         private val installedForTarget = AtomicBoolean(false)
         private val installedForAssistant = AtomicBoolean(false)
+        private val installedForDownloads = AtomicBoolean(false)
         private val installedDeviceHelper = AtomicBoolean(false)
+        private val installedWallpaperUrlHook = AtomicBoolean(false)
+        private val installedGlideFallbackHook = AtomicBoolean(false)
         private val loggedVerification = AtomicBoolean(false)
     }
 
     override fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
+        if (param.packageName == ModuleConfig.DOWNLOADS_PACKAGE) {
+            if (!installedForDownloads.compareAndSet(false, true)) return
+            val settings = loadSettings()
+            if (!settings.enabled) return
+            hookDownloadsNetworkSecurityConfig(param.defaultClassLoader, settings)
+            return
+        }
         if (param.packageName != ModuleConfig.TARGET_PACKAGE) return
         if (!installedForTarget.compareAndSet(false, true)) return
 
@@ -38,7 +48,7 @@ class HookEntry : XposedModule() {
             Log.INFO,
             TAG,
             "loading API ${apiVersion} hooks for ${param.packageName} " +
-                "(spoofDevice=${settings.spoofDevice}, device=${settings.device}, model=${settings.model})",
+                "(device=${settings.device}, model=${settings.model})",
         )
 
         val classLoader = param.defaultClassLoader
@@ -59,9 +69,7 @@ class HookEntry : XposedModule() {
         hookMiuiPcManager(classLoader, settings)
 
         // 6. Expose widget (paid widgets) tab by satisfying the host-package capability check.
-        if (settings.unlockWidgets) {
-            hookWidgetSupport(settings)
-        }
+        hookWidgetSupport(settings)
 
         // 7. Log one-shot verification once Application.onCreate completes.
         hookApplicationVerification(classLoader)
@@ -83,6 +91,8 @@ class HookEntry : XposedModule() {
         val settings = loadSettings()
         if (!settings.enabled) return
         hookMiuixDeviceHelper(param.classLoader, settings)
+        hookWallpaperThumbnailUrls(param.classLoader, settings)
+        hookGlideOkHttpFallback(param.classLoader, settings)
     }
 
     private fun hookAssistantPickerLayout(classLoader: ClassLoader, settings: HookSettings) {
@@ -111,17 +121,15 @@ class HookEntry : XposedModule() {
                     hookAssistantMamlEditor(classLoader, loadEditorWidget)
                     loadEditorWidget.toString()
                 }
-                if (settings.spoofAssistant) {
-                    installAssistantHook("request environment") {
-                        val buildSignal = resolver.environment()
-                        hookAssistantEnvironment(buildSignal, settings)
-                        buildSignal.toString()
-                    }
-                    installAssistantHook("widget host capability") {
-                        val (checkHosts, isPhone) = resolver.widgetHostCapability()
-                        hookAssistantWidgetHostCapability(checkHosts, isPhone)
-                        "$checkHosts -> $isPhone"
-                    }
+                installAssistantHook("request environment") {
+                    val buildSignal = resolver.environment()
+                    hookAssistantEnvironment(buildSignal, settings)
+                    buildSignal.toString()
+                }
+                installAssistantHook("widget host capability") {
+                    val (checkHosts, isPhone) = resolver.widgetHostCapability()
+                    hookAssistantWidgetHostCapability(checkHosts, isPhone)
+                    "$checkHosts -> $isPhone"
                 }
             }
         }.onFailure {
@@ -199,13 +207,10 @@ class HookEntry : XposedModule() {
 
             HookSettings(
                 enabled = prefs.getBoolean(ModuleConfig.KEY_ENABLED, true),
-                spoofDevice = prefs.getBoolean(ModuleConfig.KEY_SPOOF_DEVICE, true),
-                spoofAssistant = prefs.getBoolean(ModuleConfig.KEY_SPOOF_ASSISTANT, false),
                 presetId = preset.id,
                 device = device,
                 model = model,
                 marketName = marketName,
-                unlockWidgets = prefs.getBoolean(ModuleConfig.KEY_UNLOCK_WIDGETS, true),
                 verboseLog = prefs.getBoolean(ModuleConfig.KEY_VERBOSE_LOG, false),
             )
         }.getOrElse {
@@ -285,15 +290,13 @@ class HookEntry : XposedModule() {
             setStaticField(miuiBuild, "IS_TABLET", false)
             logVerbose(settings, "miui.os.Build.IS_TABLET -> false")
 
-            if (settings.spoofDevice) {
-                val deviceField = miuiBuild.declaredFields.firstOrNull {
-                    it.name == "DEVICE" && Modifier.isStatic(it.modifiers) && it.type == String::class.java
-                }
-                if (deviceField != null) {
-                    deviceField.isAccessible = true
-                    deviceField.set(null, settings.device)
-                    logVerbose(settings, "miui.os.Build.DEVICE -> ${settings.device}")
-                }
+            val deviceField = miuiBuild.declaredFields.firstOrNull {
+                it.name == "DEVICE" && Modifier.isStatic(it.modifiers) && it.type == String::class.java
+            }
+            if (deviceField != null) {
+                deviceField.isAccessible = true
+                deviceField.set(null, settings.device)
+                logVerbose(settings, "miui.os.Build.DEVICE -> ${settings.device}")
             }
         }.onFailure {
             log(Log.ERROR, TAG, "patchMiuiBuild failed", it)
@@ -301,7 +304,6 @@ class HookEntry : XposedModule() {
     }
 
     private fun patchAndroidBuild(settings: HookSettings) {
-        if (!settings.spoofDevice) return
         runCatching {
             setStaticField(Build::class.java, "DEVICE", settings.device)
             setStaticField(Build::class.java, "MODEL", settings.model)
@@ -435,6 +437,152 @@ class HookEntry : XposedModule() {
             logVerbose(settings, "hooked miuix.os.DeviceHelper.${method.name}(Context): Int")
         }.onFailure {
             log(Log.WARN, TAG, "hookMiuixDeviceHelper skipped: ${it.message}")
+        }
+    }
+
+    /**
+     * Rewrites problematic Xiaomi Theme Store CDN thumbnail URLs in GlideUrl(String, Headers)
+     * before network fetch to avoid HTTP 502 on tablet widths (e.g. w1880q100, w859q90).
+     */
+    private fun hookWallpaperThumbnailUrls(classLoader: ClassLoader, settings: HookSettings) {
+        if (!installedWallpaperUrlHook.compareAndSet(false, true)) return
+        runCatching {
+            val glideUrlClass = findClassOrNull("com.bumptech.glide.load.model.GlideUrl", classLoader) ?: return
+            val ctor = glideUrlClass.declaredConstructors.firstOrNull {
+                it.parameterCount == 2 && it.parameterTypes[0] == String::class.java
+            } ?: return
+            val loggedFirstRewrite = AtomicBoolean(false)
+
+            hook(ctor).intercept { chain ->
+                val original = chain.getArg(0) as? String
+                val rewritten = WallpaperUrlRewriter.rewrite(original)
+                if (rewritten != null) {
+                    val args = chain.args.toTypedArray()
+                    args[0] = rewritten
+                    if (loggedFirstRewrite.compareAndSet(false, true)) {
+                        log(Log.INFO, TAG, "GlideUrl rewrite active: $original -> $rewritten")
+                    } else {
+                        logVerbose(settings, "GlideUrl: $original -> $rewritten")
+                    }
+                    chain.proceed(args)
+                } else {
+                    chain.proceed()
+                }
+            }
+            log(Log.INFO, TAG, "hooked GlideUrl wallpaper thumbnail rewriter")
+        }.onFailure {
+            log(Log.WARN, TAG, "hookWallpaperThumbnailUrls skipped: ${it.message}")
+        }
+    }
+
+    /**
+     * Reactive fallback: if Xiaomi's thumbnail resizer returns HTTP 5xx even on t1.market.xiaomi.com,
+     * retry the fetch directly against the static `/download/` object endpoint.
+     * Members are resolved strictly by parameter/field types to survive R8 obfuscation.
+     */
+    private fun hookGlideOkHttpFallback(classLoader: ClassLoader, settings: HookSettings) {
+        if (!installedGlideFallbackHook.compareAndSet(false, true)) return
+        runCatching {
+            val fetcherClass = findClassOrNull(
+                "com.bumptech.glide.integration.okhttp3.OkHttpStreamFetcher",
+                classLoader,
+            ) ?: return
+            val glideUrlClass = findClassOrNull(
+                "com.bumptech.glide.load.model.GlideUrl",
+                classLoader,
+            ) ?: return
+            val priorityClass = findClassOrNull("com.bumptech.glide.Priority", classLoader) ?: return
+            val dataCallbackClass = findClassOrNull(
+                "com.bumptech.glide.load.data.DataFetcher\$DataCallback",
+                classLoader,
+            ) ?: return
+            val callClass = findClassOrNull("okhttp3.Call", classLoader) ?: return
+            val responseClass = findClassOrNull("okhttp3.Response", classLoader) ?: return
+
+            val onResponse = fetcherClass.declaredMethods.firstOrNull {
+                it.parameterCount == 2 &&
+                    it.parameterTypes[0] == callClass &&
+                    it.parameterTypes[1] == responseClass
+            } ?: return
+            val loadData = fetcherClass.declaredMethods.firstOrNull {
+                it.parameterCount == 2 &&
+                    it.parameterTypes[0] == priorityClass &&
+                    it.parameterTypes[1] == dataCallbackClass
+            }?.apply { isAccessible = true } ?: return
+
+            val glideUrlField = fetcherClass.declaredFields.firstOrNull {
+                it.type == glideUrlClass
+            }?.apply { isAccessible = true } ?: return
+            val callbackField = fetcherClass.declaredFields.firstOrNull {
+                it.type == dataCallbackClass
+            }?.apply { isAccessible = true } ?: return
+            val callField = fetcherClass.declaredFields.firstOrNull {
+                it.type == callClass
+            }?.apply { isAccessible = true } ?: return
+            val responseCodeField = responseClass.declaredFields.firstOrNull {
+                it.type == Int::class.javaPrimitiveType
+            }?.apply { isAccessible = true } ?: return
+            val responseCloseMethod = responseClass.methods.firstOrNull {
+                it.name == "close" && it.parameterCount == 0
+            }
+
+            val glideUrlCtor2 = glideUrlClass.declaredConstructors.firstOrNull {
+                it.parameterCount == 2 && it.parameterTypes[0] == String::class.java
+            }
+            val headersField = glideUrlCtor2?.let { ctor ->
+                glideUrlClass.declaredFields.firstOrNull {
+                    it.type == ctor.parameterTypes[1]
+                }?.apply { isAccessible = true }
+            }
+            val glideUrlCtor1 = glideUrlClass.declaredConstructors.firstOrNull {
+                it.parameterCount == 1 && it.parameterTypes[0] == String::class.java
+            } ?: return
+
+            val defaultPriority = priorityClass.enumConstants?.firstOrNull()
+            val loggedFirstFallback = AtomicBoolean(false)
+
+            hook(onResponse).intercept { chain ->
+                val fetcher = chain.thisObject ?: return@intercept chain.proceed()
+                val call = chain.getArg(0)
+                val response = chain.getArg(1) ?: return@intercept chain.proceed()
+                val code = responseCodeField.getInt(response)
+                if (code in 500..599 && callField.get(fetcher) === call) {
+                    val callback = callbackField.get(fetcher)
+                    val currentGlideUrl = glideUrlField.get(fetcher)
+                    val fallbackUrl = WallpaperUrlRewriter.fallbackToDownload(currentGlideUrl?.toString())
+                    if (callback != null && fallbackUrl != null) {
+                        runCatching {
+                            if (response is java.io.Closeable) {
+                                response.close()
+                            } else {
+                                responseCloseMethod?.invoke(response)
+                            }
+                        }
+                        val existingHeaders = if (currentGlideUrl != null && headersField != null) {
+                            headersField.get(currentGlideUrl)
+                        } else {
+                            null
+                        }
+                        val newGlideUrl = if (glideUrlCtor2 != null && existingHeaders != null) {
+                            glideUrlCtor2.newInstance(fallbackUrl, existingHeaders)
+                        } else {
+                            glideUrlCtor1.newInstance(fallbackUrl)
+                        }
+                        glideUrlField.set(fetcher, newGlideUrl)
+                        if (loggedFirstFallback.compareAndSet(false, true)) {
+                            log(Log.INFO, TAG, "Glide HTTP $code fallback -> $fallbackUrl")
+                        } else {
+                            logVerbose(settings, "Glide HTTP $code fallback -> $fallbackUrl")
+                        }
+                        loadData.invoke(fetcher, defaultPriority, callback)
+                        return@intercept null
+                    }
+                }
+                chain.proceed()
+            }
+            log(Log.INFO, TAG, "hooked OkHttpStreamFetcher HTTP 5xx download fallback")
+        }.onFailure {
+            log(Log.WARN, TAG, "hookGlideOkHttpFallback skipped: ${it.message}")
         }
     }
 
