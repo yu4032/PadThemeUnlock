@@ -4,10 +4,13 @@ import android.content.Context
 import android.util.Log
 import io.github.libxposed.api.XposedModule
 import java.lang.reflect.Method
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal fun XposedModule.hookAssistantMamlEditor(
     classLoader: ClassLoader,
     loadEditorWidget: Method,
+    registry: HookRegistry,
+    enabledFlag: AtomicBoolean,
 ) {
     val resourceUtils = classLoader.loadClass("com.miui.maml.widget.edit.MamlutilKt")
     val intType = Int::class.javaPrimitiveType
@@ -18,7 +21,8 @@ internal fun XposedModule.hookAssistantMamlEditor(
     )
 
     val editing = ThreadLocal<Boolean>()
-    hook(findWidget).intercept { chain ->
+    registry.installOrReplace("assistant.maml_editor.findLocalMamlInfo", findWidget) { chain ->
+        if (!enabledFlag.get()) return@installOrReplace chain.proceed()
         val result = chain.proceed()
         val width = chain.getArg(3) as Int
         val height = chain.getArg(4) as Int
@@ -26,7 +30,7 @@ internal fun XposedModule.hookAssistantMamlEditor(
             width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 ||
             (width == 2 && height == 2)
         ) {
-            return@intercept result
+            return@installOrReplace result
         }
 
         // The editor can receive launcher grid spans at twice the resource's grid scale.
@@ -41,7 +45,8 @@ internal fun XposedModule.hookAssistantMamlEditor(
             result
         }
     }
-    hook(loadEditorWidget).intercept { chain ->
+    registry.installOrReplace("assistant.maml_editor.loadWidget", loadEditorWidget) { chain ->
+        if (!enabledFlag.get()) return@installOrReplace chain.proceed()
         editing.set(true)
         try {
             chain.proceed()

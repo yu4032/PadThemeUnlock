@@ -38,7 +38,8 @@ object NetworkSecurityConfigResolver {
 
 internal fun XposedModule.hookDownloadsNetworkSecurityConfig(
     classLoader: ClassLoader,
-    settings: HookSettings,
+    registry: HookRegistry,
+    settingsProvider: () -> HookSettings,
 ) {
     val tag = "PadThemeUnlock"
     runCatching {
@@ -62,11 +63,13 @@ internal fun XposedModule.hookDownloadsNetworkSecurityConfig(
             return
         }
 
-        hook(ctor).intercept { chain ->
+        registry.installOrReplace("downloads.manifest_config_source.ctor", ctor) { chain ->
             val result = chain.proceed()
-            val pkgContext = chain.getArg(0) as? Context ?: return@intercept result
-            if (pkgContext.packageName != ModuleConfig.TARGET_PACKAGE) return@intercept result
-            val instance = chain.thisObject ?: return@intercept result
+            val settings = settingsProvider()
+            if (!settings.enabled) return@installOrReplace result
+            val pkgContext = chain.getArg(0) as? Context ?: return@installOrReplace result
+            if (pkgContext.packageName != ModuleConfig.TARGET_PACKAGE) return@installOrReplace result
+            val instance = chain.thisObject ?: return@installOrReplace result
 
             val appInfo = appInfoField?.get(instance) as? ApplicationInfo
             val fromAppInfo = if (appInfo != null && nscResField != null) {
@@ -79,7 +82,7 @@ internal fun XposedModule.hookDownloadsNetworkSecurityConfig(
             } else {
                 legacyConfigIdField?.getInt(instance) ?: 0
             }
-            if (configuredResId == 0) return@intercept result
+            if (configuredResId == 0) return@installOrReplace result
 
             val res = pkgContext.resources
             val typeName = runCatching { res.getResourceTypeName(configuredResId) }.getOrNull()

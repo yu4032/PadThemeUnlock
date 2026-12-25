@@ -1,10 +1,13 @@
 package com.hellovoid.padthemeunlock.ui
 
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import com.hellovoid.padthemeunlock.config.ModuleConfig
+import com.hellovoid.padthemeunlock.service.XposedServiceHolder
+import com.hellovoid.padthemeunlock.xposed.OrientationPolicy
 
 /**
  * Translucent bridge Activity that translates tablet-only wallpaper picker/settings
@@ -28,31 +31,48 @@ class WallpaperPickerBridgeActivity : Activity() {
         }
 
         val extras = intent?.extras
-        val forward = Intent(targetAction).setPackage(ModuleConfig.TARGET_PACKAGE).apply {
-            if (extras != null) {
-                putExtras(extras)
-            }
-        }
+        val enabled = runCatching {
+            XposedServiceHolder.getPreferences(this).first.getBoolean(ModuleConfig.KEY_ENABLED, true)
+        }.getOrDefault(true)
+        val forward = buildForwardIntent(targetAction, extras, enabled)
 
         runCatching {
             startActivity(forward)
         }.onFailure {
             if (targetAction != ACTION_PHONE_SETTING_WALLPAPER) {
                 runCatching {
-                    val fallback = Intent(ACTION_PHONE_SETTING_WALLPAPER)
-                        .setPackage(ModuleConfig.TARGET_PACKAGE)
-                        .apply {
-                            if (extras != null) {
-                                putExtras(extras)
-                            }
-                        }
-                    startActivity(fallback)
+                    startActivity(buildForwardIntent(ACTION_PHONE_SETTING_WALLPAPER, extras, enabled))
                 }
             }
         }
 
         finish()
         disableTransition()
+    }
+
+    private fun buildForwardIntent(action: String, extras: Bundle?, useProxy: Boolean): Intent {
+        val base = Intent(action).setPackage(ModuleConfig.TARGET_PACKAGE).apply {
+            if (extras != null) {
+                putExtras(extras)
+            }
+        }
+        if (!useProxy) return base
+        val resolved = runCatching {
+            packageManager.resolveActivity(base, 0)?.activityInfo
+        }.getOrNull() ?: return base
+        if (OrientationPolicy.rewriteRequestedOrientation(resolved.screenOrientation) == null) {
+            return base
+        }
+        val stub = OrientationPolicy.resolveProxyStub(resolved.name) ?: return base
+        val stubExists = runCatching {
+            packageManager.getActivityInfo(ComponentName(ModuleConfig.TARGET_PACKAGE, stub), 0)
+            true
+        }.getOrDefault(false)
+        if (!stubExists) return base
+        return base.apply {
+            putExtra(OrientationPolicy.EXTRA_PROXY_TARGET, resolved.name)
+            component = ComponentName(ModuleConfig.TARGET_PACKAGE, stub)
+        }
     }
 
     private fun disableTransition() {

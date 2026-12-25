@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.sp
 import com.hellovoid.padthemeunlock.BuildConfig
 import com.hellovoid.padthemeunlock.config.ModuleConfig
 import com.hellovoid.padthemeunlock.service.XposedServiceHolder
+import io.github.libxposed.service.HookedTarget
 import io.github.libxposed.service.XposedService
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
@@ -78,6 +79,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         XposedServiceHolder.refreshScope()
+        XposedServiceHolder.refreshTargets()
     }
 }
 
@@ -86,6 +88,7 @@ private fun PadThemeUnlockScreen() {
     val context = LocalContext.current
     val xposedService by XposedServiceHolder.service.collectAsState()
     val scopeList by XposedServiceHolder.scopeList.collectAsState()
+    val runningTargets by XposedServiceHolder.runningTargets.collectAsState()
     val scrollBehavior = MiuixScrollBehavior()
 
     var isRemotePrefs by remember { mutableStateOf(false) }
@@ -160,8 +163,14 @@ private fun PadThemeUnlockScreen() {
                     hasTargetScope = hasTargetScope,
                     hasAssistantScope = hasAssistantScope,
                     hasDownloadsScope = hasDownloadsScope,
+                    runningTargets = runningTargets,
                     onRequestScopes = { packages ->
                         XposedServiceHolder.requestScopes(packages) { _, msg ->
+                            showToast(context, msg)
+                        }
+                    },
+                    onHotReload = { targets ->
+                        XposedServiceHolder.hotReloadTargets(targets) { msg ->
                             showToast(context, msg)
                         }
                     },
@@ -174,7 +183,7 @@ private fun PadThemeUnlockScreen() {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     SwitchPreference(
                         title = "启用解锁总开关",
-                        summary = "开启主题壁纸解锁与机型伪装（勾选智能助理/下载管理作用域后自动一并生效）",
+                        summary = "开启主题壁纸解锁与机型伪装，修改后实时生效",
                         checked = enabled,
                         onCheckedChange = { checked ->
                             enabled = checked
@@ -218,7 +227,7 @@ private fun PadThemeUnlockScreen() {
                                     putString(ModuleConfig.KEY_CUSTOM_MARKET_NAME, preset.marketName)
                                     apply()
                                 }
-                                showToast(context, "已切换为 ${preset.marketName}，重启对应应用后生效")
+                                showToast(context, "已切换为 ${preset.marketName}，配置已实时同步")
                             }
                         },
                     )
@@ -292,7 +301,7 @@ private fun PadThemeUnlockScreen() {
                                     apply()
                                 }
                                 val tip = if (isRemotePrefs) {
-                                    "已保存至 RemotePreferences，强行停止对应应用后生效"
+                                    "配置已实时同步至运行中的目标应用"
                                 } else {
                                     "已保存至本地（服务未连接，请先在 LSPosed 中启用模块）"
                                 }
@@ -308,15 +317,27 @@ private fun PadThemeUnlockScreen() {
                 SmallTitle(text = "快捷操作")
                 Card(modifier = Modifier.fillMaxWidth()) {
                     ArrowPreference(
-                        title = "直接打开「主题壁纸」主页",
-                        summary = "直达手机版 ThemeResourceTabActivity",
+                        title = "打开「主题壁纸」主页",
+                        summary = "直达完整版主题商店",
                         onClick = { openThemeStoreHome(context) },
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
                         title = "打开「主题壁纸」应用详情",
-                        summary = "修改配置后可在此强行停止或清除缓存",
-                        onClick = { openThemeManagerAppInfo(context) },
+                        summary = "需要清理缓存或手动强行停止时可快速进入",
+                        onClick = { openAppInfo(context, ModuleConfig.TARGET_PACKAGE, "主题壁纸") },
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    ArrowPreference(
+                        title = "打开「智能助理」应用详情",
+                        summary = "需要手动强行停止或查看权限时可快速进入",
+                        onClick = { openAppInfo(context, ModuleConfig.ASSISTANT_PACKAGE, "智能助理") },
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    ArrowPreference(
+                        title = "打开「下载管理」应用详情",
+                        summary = "需要手动强行停止或查看权限时可快速进入",
+                        onClick = { openAppInfo(context, ModuleConfig.DOWNLOADS_PACKAGE, "下载管理") },
                     )
                 }
             }
@@ -329,10 +350,10 @@ private fun PadThemeUnlockScreen() {
                     insideMargin = PaddingValues(16.dp),
                 ) {
                     Text(
-                        text = "1. 本模块基于 libxposed API 102（支持 API 101+），必需勾选「主题壁纸」，按需勾选「智能助理」（小部件适配）与「下载管理」（模块无损替换修复下载 300005）。\n" +
-                            "2. 修改选项或伪装机型后，请强行停止对应应用后重开。\n" +
-                            "3. 已自动拦截 ro.miui.support.system.app.uninstall.v2，避免平板未预装壳应用时跳转 Play 商店。\n" +
-                            "4. 本模块仅解锁平板/手机形态差异导致的分类与入口，不含任何付费/DRM 校验绕过。\n" +
+                        text = "1. 使用前需先安装手机版「主题壁纸」；如需使用完整桌面小部件，可一并安装手机版「智能助理」。\n" +
+                            "2. 推荐在 LSPosed 中全部勾选「主题壁纸」「智能助理」「下载管理」作用域，以避免小部件适配异常或资源下载失败。\n" +
+                            "3. 修改开关、切换机型或更新模块后会自动生效，无需手动重启应用（首次勾选作用域或已打开的缓存页面重新进入即可）。\n" +
+                            "4. 本模块仅适配平板与手机的形态差异，不含任何付费或 DRM 校验绕过。\n" +
                             "5. 当前版本：v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                         fontSize = 13.sp,
                         lineHeight = 20.sp,
@@ -358,7 +379,9 @@ private fun StatusCard(
     hasTargetScope: Boolean,
     hasAssistantScope: Boolean,
     hasDownloadsScope: Boolean,
+    runningTargets: List<HookedTarget>,
     onRequestScopes: (List<String>) -> Unit,
+    onHotReload: (List<HookedTarget>) -> Unit,
 ) {
     val active = service != null
     val accent = if (active) Color(0xFF16A34A) else Color(0xFFDC2626)
@@ -448,6 +471,47 @@ private fun StatusCard(
                 else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
             },
         )
+        val staleTargets = runningTargets.filter {
+            it.state == HookedTarget.State.STALE || it.state == HookedTarget.State.FAILED
+        }
+        if (service != null) {
+            Spacer(modifier = Modifier.height(4.dp))
+            val runningLabels = runningTargets.map { target ->
+                when {
+                    target.processName == ModuleConfig.TARGET_PACKAGE ||
+                        target.processName.startsWith("${ModuleConfig.TARGET_PACKAGE}:") -> "主题壁纸"
+                    target.processName == ModuleConfig.ASSISTANT_PACKAGE ||
+                        target.processName.startsWith("${ModuleConfig.ASSISTANT_PACKAGE}:") -> "智能助理"
+                    target.processName == "android.process.media" ||
+                        target.processName == ModuleConfig.DOWNLOADS_PACKAGE ||
+                        target.processName.startsWith("${ModuleConfig.DOWNLOADS_PACKAGE}:") -> "下载管理"
+                    else -> target.processName
+                }
+            }.distinct().joinToString("、")
+            val hotReloadText = when {
+                runningTargets.isEmpty() -> "热重载：已就绪（等待目标应用运行）"
+                staleTargets.isEmpty() -> "热重载：运行中（$runningLabels）· 均已最新"
+                else -> "热重载：${staleTargets.size} 个运行中进程待更新"
+            }
+            Text(
+                text = hotReloadText,
+                fontSize = 12.sp,
+                color = when {
+                    runningTargets.isEmpty() -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+                    staleTargets.isEmpty() -> Color(0xFF16A34A)
+                    else -> Color(0xFFD97706)
+                },
+            )
+        }
+        if (service != null && staleTargets.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(10.dp))
+            TextButton(
+                text = "一键热重载待更新进程",
+                colors = ButtonDefaults.textButtonColorsPrimary(),
+                modifier = Modifier.fillMaxWidth(),
+                onClick = { onHotReload(staleTargets) },
+            )
+        }
         if (service != null && missingScopes.isNotEmpty()) {
             Spacer(modifier = Modifier.height(12.dp))
             val needsAttention = missingScopes.any { it.required }
@@ -489,14 +553,14 @@ private fun openThemeStoreHome(context: Context) {
     }
 }
 
-private fun openThemeManagerAppInfo(context: Context) {
+private fun openAppInfo(context: Context, packageName: String, appLabel: String) {
     runCatching {
         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-            data = Uri.parse("package:${ModuleConfig.TARGET_PACKAGE}")
+            data = Uri.parse("package:$packageName")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)
     }.onFailure {
-        showToast(context, "无法打开应用详情，请手动进入系统设置")
+        showToast(context, "无法打开「$appLabel」应用详情，请手动进入系统设置")
     }
 }

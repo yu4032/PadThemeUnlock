@@ -5,8 +5,9 @@ import android.content.res.Configuration
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
+import java.util.concurrent.atomic.AtomicBoolean
 
-internal fun fitAssistantPickerToNavigation(activity: Activity) {
+internal fun fitAssistantPickerToNavigation(activity: Activity, enabledFlag: AtomicBoolean) {
     val resources = activity.resources
     val packageName = activity.packageName
     val content = activity.findViewById<View>(
@@ -33,6 +34,21 @@ internal fun fitAssistantPickerToNavigation(activity: Activity) {
         val params = content.layoutParams as? LinearLayout.LayoutParams
             ?: return@addOnGlobalLayoutListener
         val split = navigation.visibility == View.VISIBLE && divider.visibility == View.VISIBLE
+        if (!enabledFlag.get()) {
+            if (params.width == adjustedWidth) {
+                val stockWidth = if (split) {
+                    resources.getDimensionPixelOffset(stockWidthId)
+                } else {
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                }
+                if (params.width != stockWidth) {
+                    params.width = stockWidth
+                    content.layoutParams = params
+                }
+            }
+            adjustedWidth = null
+            return@addOnGlobalLayoutListener
+        }
         val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val width = if (split && landscape) {
             val available = panel.width - panel.paddingLeft - panel.paddingRight

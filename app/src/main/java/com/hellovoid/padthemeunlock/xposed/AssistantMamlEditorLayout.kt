@@ -6,6 +6,7 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.view.View
 import io.github.libxposed.api.XposedModule
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 internal data class EditorPreviewLayout(
@@ -64,20 +65,30 @@ internal fun computeEditorPreviewLayout(
     )
 }
 
-internal fun XposedModule.hookAssistantMamlEditorLayout(classLoader: ClassLoader) {
+internal fun XposedModule.hookAssistantMamlEditorLayout(
+    classLoader: ClassLoader,
+    registry: HookRegistry,
+    enabledFlag: AtomicBoolean,
+) {
     val editor = classLoader.loadClass("com.miui.personalassistant.maml.edit.EditMamlActivity")
     val onCreate = editor.getDeclaredMethod("onCreate", Bundle::class.java)
     val getWidgetRect = runCatching { editor.getMethod("getRect") }.getOrNull()
-    hook(onCreate).intercept { chain ->
+    registry.installOrReplace("assistant.editor_layout.onCreate", onCreate) { chain ->
         val result = chain.proceed()
-        val activity = chain.thisObject as Activity
-        val widgetRect = runCatching { getWidgetRect?.invoke(activity) as? Rect }.getOrNull()
-        fitLandscapeEditor(activity, if (widgetRect != null) Rect(widgetRect) else Rect())
+        if (enabledFlag.get()) {
+            val activity = chain.thisObject as Activity
+            val widgetRect = runCatching { getWidgetRect?.invoke(activity) as? Rect }.getOrNull()
+            fitLandscapeEditor(activity, if (widgetRect != null) Rect(widgetRect) else Rect(), enabledFlag)
+        }
         result
     }
 }
 
-private fun fitLandscapeEditor(activity: Activity, widgetRect: Rect) {
+private fun fitLandscapeEditor(
+    activity: Activity,
+    widgetRect: Rect,
+    enabledFlag: AtomicBoolean,
+) {
     val resources = activity.resources
     fun view(name: String): View? =
         activity.findViewById(resources.getIdentifier(name, "id", activity.packageName))
@@ -93,6 +104,28 @@ private fun fitLandscapeEditor(activity: Activity, widgetRect: Rect) {
         val frame = view("mamlContainerParent") ?: return@addOnGlobalLayoutListener
         val preview = view("mamlContainer") ?: return@addOnGlobalLayoutListener
         if (content.parent !== sheet || preview.parent !== frame) return@addOnGlobalLayoutListener
+
+        if (!enabledFlag.get()) {
+            if (adjustedContentHeight != null) {
+                val contentParams = content.layoutParams
+                if (originalContentHeight > 0 && contentParams.height != originalContentHeight) {
+                    contentParams.height = originalContentHeight
+                    content.layoutParams = contentParams
+                }
+                adjustedContentHeight = null
+            }
+            if (adjustedFrameHeight != null) {
+                val frameParams = frame.layoutParams
+                if (originalFrameHeight > 0 && frameParams.height != originalFrameHeight) {
+                    frameParams.height = originalFrameHeight
+                    frame.layoutParams = frameParams
+                }
+                adjustedFrameHeight = null
+            }
+            if (preview.scaleX != 1f) preview.scaleX = 1f
+            if (preview.scaleY != 1f) preview.scaleY = 1f
+            return@addOnGlobalLayoutListener
+        }
 
         val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val contentParams = content.layoutParams

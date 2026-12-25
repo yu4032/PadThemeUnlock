@@ -3,6 +3,7 @@ package com.hellovoid.padthemeunlock.xposed
 import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.os.Bundle
@@ -21,167 +22,349 @@ class HookEntry : XposedModule() {
 
     companion object {
         private const val TAG = "PadThemeUnlock"
-        private val installedForTarget = AtomicBoolean(false)
-        private val installedForAssistant = AtomicBoolean(false)
-        private val installedForDownloads = AtomicBoolean(false)
-        private val installedDeviceHelper = AtomicBoolean(false)
-        private val installedWallpaperUrlHook = AtomicBoolean(false)
-        private val installedGlideFallbackHook = AtomicBoolean(false)
-        private val loggedVerification = AtomicBoolean(false)
+
+        private const val STATE_ACTIVE_PACKAGE = "activePackage"
+        private const val STATE_DEFAULT_CL = "defaultClassLoader"
+        private const val STATE_READY_CL = "readyClassLoader"
+        private const val STATE_ENABLED_FLAG = "enabledFlag"
+        private const val STATE_TARGET_LOADED = "installedTargetLoaded"
+        private const val STATE_TARGET_READY = "installedTargetReady"
+        private const val STATE_ASSISTANT_READY = "installedAssistantReady"
+        private const val STATE_DOWNLOADS_LOADED = "installedDownloadsLoaded"
+        private const val STATE_LOGGED_VERIFY = "loggedVerification"
+        private const val STATE_ORIG_ANDROID_CAPTURED = "origAndroidCaptured"
+        private const val STATE_ORIG_ANDROID_DEVICE = "origAndroidDevice"
+        private const val STATE_ORIG_ANDROID_MODEL = "origAndroidModel"
+        private const val STATE_ORIG_ANDROID_PRODUCT = "origAndroidProduct"
+        private const val STATE_ORIG_MIUI_CAPTURED = "origMiuiCaptured"
+        private const val STATE_ORIG_MIUI_IS_TABLET = "origMiuiIsTablet"
+        private const val STATE_ORIG_MIUI_DEVICE = "origMiuiDevice"
+        private const val STATE_AST_EDITOR_LOADER = "assistantEditorWidgetLoader"
+        private const val STATE_AST_ENV_METHOD = "assistantEnvironmentMethod"
+        private const val STATE_AST_CHECK_HOSTS = "assistantCheckHostsMethod"
+        private const val STATE_AST_IS_PHONE = "assistantIsPhoneMethod"
+    }
+
+    private var processName: String = ""
+    private var activePackage: String? = null
+    private var defaultClassLoader: ClassLoader? = null
+    private var readyClassLoader: ClassLoader? = null
+
+    @Volatile
+    private var currentSettings: HookSettings = HookSettings()
+    private var enabledFlag: AtomicBoolean = AtomicBoolean(true)
+    private var remotePrefs: SharedPreferences? = null
+
+    // Strong reference prevents SharedPreferences from garbage-collecting the listener.
+    private val prefChangeListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, key -> onPreferencesChanged(key) }
+
+    private var origAndroidCaptured: Boolean = false
+    private var origAndroidDevice: String? = null
+    private var origAndroidModel: String? = null
+    private var origAndroidProduct: String? = null
+
+    private var origMiuiCaptured: Boolean = false
+    private var origMiuiIsTablet: Boolean? = null
+    private var origMiuiDevice: String? = null
+
+    private var assistantEditorWidgetLoader: Method? = null
+    private var assistantEnvironmentMethod: Method? = null
+    private var assistantCheckHostsMethod: Method? = null
+    private var assistantIsPhoneMethod: Method? = null
+
+    private var installedTargetLoaded = AtomicBoolean(false)
+    private var installedTargetReady = AtomicBoolean(false)
+    private var installedAssistantReady = AtomicBoolean(false)
+    private var installedDownloadsLoaded = AtomicBoolean(false)
+    private var loggedVerification = AtomicBoolean(false)
+
+    override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
+        processName = param.processName
     }
 
     override fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
-        if (param.packageName == ModuleConfig.DOWNLOADS_PACKAGE) {
-            if (!installedForDownloads.compareAndSet(false, true)) return
-            val settings = loadSettings()
-            if (!settings.enabled) return
-            hookDownloadsNetworkSecurityConfig(param.defaultClassLoader, settings)
-            return
+        when (param.packageName) {
+            ModuleConfig.DOWNLOADS_PACKAGE -> {
+                if (!installedDownloadsLoaded.compareAndSet(false, true)) return
+                activePackage = ModuleConfig.DOWNLOADS_PACKAGE
+                defaultClassLoader = param.defaultClassLoader
+                ensurePreferencesAttached()
+                val registry = HookRegistry(this)
+                hookDownloadsNetworkSecurityConfig(param.defaultClassLoader, registry) { currentSettings }
+                log(
+                    Log.INFO,
+                    TAG,
+                    "loaded API $apiVersion hooks for ${param.packageName} (enabled=${currentSettings.enabled})",
+                )
+            }
+
+            ModuleConfig.ASSISTANT_PACKAGE -> {
+                if (activePackage == null) {
+                    activePackage = ModuleConfig.ASSISTANT_PACKAGE
+                }
+                if (defaultClassLoader == null) {
+                    defaultClassLoader = param.defaultClassLoader
+                }
+                ensurePreferencesAttached()
+            }
+
+            ModuleConfig.TARGET_PACKAGE -> {
+                if (!installedTargetLoaded.compareAndSet(false, true)) return
+                activePackage = ModuleConfig.TARGET_PACKAGE
+                defaultClassLoader = param.defaultClassLoader
+                ensurePreferencesAttached()
+                val settings = currentSettings
+
+                log(
+                    Log.INFO,
+                    TAG,
+                    "loading API $apiVersion hooks for ${param.packageName} " +
+                        "(enabled=${settings.enabled}, device=${settings.device}, model=${settings.model})",
+                )
+
+                val registry = HookRegistry(this)
+                installTargetLoadedHooks(
+                    classLoader = param.defaultClassLoader,
+                    registry = registry,
+                    installVerification = true,
+                )
+            }
         }
-        if (param.packageName != ModuleConfig.TARGET_PACKAGE) return
-        if (!installedForTarget.compareAndSet(false, true)) return
-
-        val settings = loadSettings()
-        if (!settings.enabled) return
-
-        log(
-            Log.INFO,
-            TAG,
-            "loading API ${apiVersion} hooks for ${param.packageName} " +
-                "(device=${settings.device}, model=${settings.model})",
-        )
-
-        val classLoader = param.defaultClassLoader
-
-        // 1. Hook android.os.SystemProperties FIRST so miuix.os.Build.<clinit>() sees phone values.
-        hookSystemProperties(classLoader, settings)
-
-        // 2. Patch miui.os.Build static fields.
-        patchMiuiBuild(classLoader, settings)
-
-        // 3. Patch android.os.Build static fields for server API parameters (ParamInterceptor / OnlineService).
-        patchAndroidBuild(settings)
-
-        // 4. Hook miui.util.FeatureParser (e.g. DeviceFeatureUtils reading "is_pad").
-        hookFeatureParser(classLoader, settings)
-
-        // 5. Hook android.pc.MiuiPcManager to disable PC-mode detection on tablets.
-        hookMiuiPcManager(classLoader, settings)
-
-        // 6. Expose widget (paid widgets) tab by satisfying the host-package capability check.
-        hookWidgetSupport(settings)
-
-        // 7. Log one-shot verification once Application.onCreate completes.
-        hookApplicationVerification(classLoader)
     }
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
-        if (param.packageName == ModuleConfig.ASSISTANT_PACKAGE) {
-            if (!installedForAssistant.compareAndSet(false, true)) return
-            val settings = loadSettings()
-            if (!settings.enabled) return
-            hookAssistantPickerLayout(param.classLoader, settings)
-            runCatching { hookAssistantMamlEditorLayout(param.classLoader) }.onFailure {
-                logVerbose(settings, "assistant editor layout hook unavailable: ${it.javaClass.simpleName}")
+        when (param.packageName) {
+            ModuleConfig.ASSISTANT_PACKAGE -> {
+                if (!installedAssistantReady.compareAndSet(false, true)) return
+                activePackage = ModuleConfig.ASSISTANT_PACKAGE
+                readyClassLoader = param.classLoader
+                ensurePreferencesAttached()
+                val registry = HookRegistry(this)
+                installAssistantReadyHooks(param.classLoader, registry)
+                log(
+                    Log.INFO,
+                    TAG,
+                    "loaded API $apiVersion ready hooks for ${param.packageName} (enabled=${currentSettings.enabled})",
+                )
             }
-            hookParsedAssistantMethods(param.classLoader, settings)
-            return
+
+            ModuleConfig.TARGET_PACKAGE -> {
+                if (!installedTargetReady.compareAndSet(false, true)) return
+                activePackage = ModuleConfig.TARGET_PACKAGE
+                readyClassLoader = param.classLoader
+                ensurePreferencesAttached()
+                val registry = HookRegistry(this)
+                installTargetReadyHooks(param.classLoader, registry)
+            }
         }
-        if (param.packageName != ModuleConfig.TARGET_PACKAGE) return
-        val settings = loadSettings()
-        if (!settings.enabled) return
-        hookMiuixDeviceHelper(param.classLoader, settings)
-        hookWallpaperThumbnailUrls(param.classLoader, settings)
-        hookGlideOkHttpFallback(param.classLoader, settings)
     }
 
-    private fun hookAssistantPickerLayout(classLoader: ClassLoader, settings: HookSettings) {
+    override fun onHotReloading(param: XposedModuleInterface.HotReloadingParam): Boolean {
+        detachPreferences()
+        val state = HashMap<String, Any?>()
+        state[STATE_ACTIVE_PACKAGE] = activePackage
+        state[STATE_DEFAULT_CL] = defaultClassLoader
+        state[STATE_READY_CL] = readyClassLoader
+        state[STATE_ENABLED_FLAG] = enabledFlag
+        state[STATE_TARGET_LOADED] = installedTargetLoaded
+        state[STATE_TARGET_READY] = installedTargetReady
+        state[STATE_ASSISTANT_READY] = installedAssistantReady
+        state[STATE_DOWNLOADS_LOADED] = installedDownloadsLoaded
+        state[STATE_LOGGED_VERIFY] = loggedVerification
+        state[STATE_ORIG_ANDROID_CAPTURED] = origAndroidCaptured
+        state[STATE_ORIG_ANDROID_DEVICE] = origAndroidDevice
+        state[STATE_ORIG_ANDROID_MODEL] = origAndroidModel
+        state[STATE_ORIG_ANDROID_PRODUCT] = origAndroidProduct
+        state[STATE_ORIG_MIUI_CAPTURED] = origMiuiCaptured
+        state[STATE_ORIG_MIUI_IS_TABLET] = origMiuiIsTablet
+        state[STATE_ORIG_MIUI_DEVICE] = origMiuiDevice
+        state[STATE_AST_EDITOR_LOADER] = assistantEditorWidgetLoader
+        state[STATE_AST_ENV_METHOD] = assistantEnvironmentMethod
+        state[STATE_AST_CHECK_HOSTS] = assistantCheckHostsMethod
+        state[STATE_AST_IS_PHONE] = assistantIsPhoneMethod
+        param.setSavedInstanceState(state)
+        log(Log.INFO, TAG, "onHotReloading accepted (process=$processName, pkg=$activePackage)")
+        return true
+    }
+
+    override fun onHotReloaded(param: XposedModuleInterface.HotReloadedParam) {
+        processName = param.processName
+        val state = param.savedInstanceState as? Map<*, *>
+        if (state != null) {
+            activePackage = state[STATE_ACTIVE_PACKAGE] as? String
+            defaultClassLoader = state[STATE_DEFAULT_CL] as? ClassLoader
+            readyClassLoader = state[STATE_READY_CL] as? ClassLoader
+            (state[STATE_ENABLED_FLAG] as? AtomicBoolean)?.let { enabledFlag = it }
+            (state[STATE_TARGET_LOADED] as? AtomicBoolean)?.let { installedTargetLoaded = it }
+            (state[STATE_TARGET_READY] as? AtomicBoolean)?.let { installedTargetReady = it }
+            (state[STATE_ASSISTANT_READY] as? AtomicBoolean)?.let { installedAssistantReady = it }
+            (state[STATE_DOWNLOADS_LOADED] as? AtomicBoolean)?.let { installedDownloadsLoaded = it }
+            (state[STATE_LOGGED_VERIFY] as? AtomicBoolean)?.let { loggedVerification = it }
+            origAndroidCaptured = state[STATE_ORIG_ANDROID_CAPTURED] as? Boolean ?: false
+            origAndroidDevice = state[STATE_ORIG_ANDROID_DEVICE] as? String
+            origAndroidModel = state[STATE_ORIG_ANDROID_MODEL] as? String
+            origAndroidProduct = state[STATE_ORIG_ANDROID_PRODUCT] as? String
+            origMiuiCaptured = state[STATE_ORIG_MIUI_CAPTURED] as? Boolean ?: false
+            origMiuiIsTablet = state[STATE_ORIG_MIUI_IS_TABLET] as? Boolean
+            origMiuiDevice = state[STATE_ORIG_MIUI_DEVICE] as? String
+            assistantEditorWidgetLoader = state[STATE_AST_EDITOR_LOADER] as? Method
+            assistantEnvironmentMethod = state[STATE_AST_ENV_METHOD] as? Method
+            assistantCheckHostsMethod = state[STATE_AST_CHECK_HOSTS] as? Method
+            assistantIsPhoneMethod = state[STATE_AST_IS_PHONE] as? Method
+        }
+
+        if (activePackage == null) {
+            activePackage = HotReloadHelper.inferPackageFromProcessName(param.processName)
+        }
+
+        if (readyClassLoader == null || defaultClassLoader == null) {
+            val bootCl = Any::class.java.classLoader
+            val sysCl = ClassLoader.getSystemClassLoader()
+            for (handle in param.oldHookHandles) {
+                val cl = runCatching { handle.executable.declaringClass.classLoader }.getOrNull()
+                if (cl != null && cl !== bootCl && cl !== sysCl) {
+                    if (readyClassLoader == null) readyClassLoader = cl
+                    if (defaultClassLoader == null) defaultClassLoader = cl
+                    break
+                }
+            }
+            if (defaultClassLoader == null) {
+                defaultClassLoader = sysCl
+            }
+        }
+
+        ensurePreferencesAttached()
+        val registry = HookRegistry(this, param.oldHookHandles)
+
+        when (activePackage) {
+            ModuleConfig.DOWNLOADS_PACKAGE -> {
+                val cl = defaultClassLoader ?: ClassLoader.getSystemClassLoader()
+                hookDownloadsNetworkSecurityConfig(cl, registry) { currentSettings }
+                installedDownloadsLoaded.set(true)
+            }
+
+            ModuleConfig.TARGET_PACKAGE -> {
+                val loadCl = defaultClassLoader ?: ClassLoader.getSystemClassLoader()
+                installTargetLoadedHooks(
+                    classLoader = loadCl,
+                    registry = registry,
+                    installVerification = false,
+                )
+                installedTargetLoaded.set(true)
+                val readyCl = readyClassLoader
+                if (readyCl != null) {
+                    installTargetReadyHooks(readyCl, registry)
+                    installedTargetReady.set(true)
+                }
+            }
+
+            ModuleConfig.ASSISTANT_PACKAGE -> {
+                val readyCl = readyClassLoader ?: defaultClassLoader
+                if (readyCl != null) {
+                    installAssistantReadyHooks(readyCl, registry)
+                    installedAssistantReady.set(true)
+                }
+            }
+        }
+
+        registry.unhookRemaining()
+        log(
+            Log.INFO,
+            TAG,
+            "onHotReloaded completed (pkg=$activePackage, replaced=${registry.replacedCount}, " +
+                "fresh=${registry.freshCount}, unhooked=${registry.unhookedCount}, " +
+                "enabled=${currentSettings.enabled})",
+        )
+    }
+
+    private fun installTargetLoadedHooks(
+        classLoader: ClassLoader,
+        registry: HookRegistry,
+        installVerification: Boolean,
+    ) {
+        captureOriginalBuildFields(classLoader)
+
+        // 1. Hook android.os.SystemProperties FIRST so miuix.os.Build.<clinit>() sees phone values.
+        hookSystemProperties(classLoader, registry)
+
+        // 2. Patch/restore miui.os.Build & android.os.Build static fields according to currentSettings.
+        syncBuildFields(classLoader, currentSettings)
+
+        // 3. Hook miui.util.FeatureParser (e.g. DeviceFeatureUtils reading "is_pad").
+        hookFeatureParser(classLoader, registry)
+
+        // 4. Hook android.pc.MiuiPcManager to disable PC-mode detection on tablets.
+        hookMiuiPcManager(classLoader, registry)
+
+        // 5. Expose widget (paid widgets) tab by satisfying the host-package capability check.
+        hookWidgetSupport(registry)
+
+        // 6. Unlock portrait-locked phone Theme Store activities on tablets.
+        hookPortraitOrientationUnlock(registry) { currentSettings }
+
+        // 7. Log one-shot verification once Application.onCreate completes (cold load only).
+        if (installVerification) {
+            hookApplicationVerification(classLoader, registry)
+        }
+    }
+
+    private fun installTargetReadyHooks(classLoader: ClassLoader, registry: HookRegistry) {
+        hookMiuixDeviceHelper(classLoader, registry)
+        hookWallpaperThumbnailUrls(classLoader, registry)
+        hookGlideOkHttpFallback(classLoader, registry)
+    }
+
+    private fun installAssistantReadyHooks(classLoader: ClassLoader, registry: HookRegistry) {
+        hookAssistantPickerLayout(classLoader, registry)
+        runCatching { hookAssistantMamlEditorLayout(classLoader, registry, enabledFlag) }.onFailure {
+            logVerbose(currentSettings, "assistant editor layout hook unavailable: ${it.javaClass.simpleName}")
+        }
+        hookParsedAssistantMethods(classLoader, registry)
+    }
+
+    private fun ensurePreferencesAttached() {
+        if (remotePrefs != null) return
         runCatching {
-            val picker = classLoader.loadClass(
-                "com.miui.personalassistant.picker.business.home.pages.PickerHomeActivity",
-            )
-            val onCreate = picker.getDeclaredMethod("onCreate", Bundle::class.java)
-            hook(onCreate).intercept { chain ->
-                val result = chain.proceed()
-                fitAssistantPickerToNavigation(chain.thisObject as Activity)
-                result
-            }
-        }.onFailure {
-            logVerbose(settings, "assistant picker layout hook unavailable: ${it.javaClass.simpleName}")
-        }
-    }
-
-    private fun hookParsedAssistantMethods(classLoader: ClassLoader, settings: HookSettings) {
-        runCatching {
-            System.loadLibrary("dexkit")
-            DexKitBridge.create(classLoader, false).use { dex ->
-                val resolver = AssistantDexResolver(dex, classLoader)
-                installAssistantHook("editor widget loader") {
-                    val loadEditorWidget = resolver.editorWidgetLoader()
-                    hookAssistantMamlEditor(classLoader, loadEditorWidget)
-                    loadEditorWidget.toString()
-                }
-                installAssistantHook("request environment") {
-                    val buildSignal = resolver.environment()
-                    hookAssistantEnvironment(buildSignal, settings)
-                    buildSignal.toString()
-                }
-                installAssistantHook("widget host capability") {
-                    val (checkHosts, isPhone) = resolver.widgetHostCapability()
-                    hookAssistantWidgetHostCapability(checkHosts, isPhone)
-                    "$checkHosts -> $isPhone"
-                }
-            }
-        }.onFailure {
-            log(Log.WARN, TAG, "assistant DEX parsing unavailable", it)
-        }
-    }
-
-    private fun installAssistantHook(label: String, install: () -> String) {
-        runCatching(install).onSuccess { target ->
-            log(Log.INFO, TAG, "assistant DEX resolved $label: $target")
-        }.onFailure {
-            log(Log.WARN, TAG, "assistant $label hook unavailable: ${it.message}")
-        }
-    }
-
-    private fun hookAssistantEnvironment(buildSignal: Method, settings: HookSettings) {
-        val loggedSignal = AtomicBoolean(false)
-        hook(buildSignal).intercept { chain ->
-            val signal = chain.proceed() as? JSONObject ?: return@intercept null
-            val terminal = signal.optString("terminal")
-            if (terminal == "pad" && signal.has("phoneDevice") && signal.has("phoneModel")) {
-                signal.put("terminal", "phone")
-                signal.put("phoneDevice", settings.device)
-                signal.put("phoneModel", settings.model)
-                if (loggedSignal.compareAndSet(false, true)) {
-                    log(Log.INFO, TAG, "assistant environment: terminal=$terminal -> phone, " +
-                        "device=${settings.device}, model=${settings.model}, Build.DEVICE=${Build.DEVICE}")
-                }
-            }
-            signal
-        }
-    }
-
-    private fun hookAssistantWidgetHostCapability(checkHosts: Method, isPhone: Method) {
-        val checkingHosts = ThreadLocal<Boolean>()
-        hook(isPhone).intercept { chain ->
-            if (checkingHosts.get() == true) true else chain.proceed()
-        }
-        hook(checkHosts).intercept { chain ->
-            val alreadyChecking = checkingHosts.get() == true
-            checkingHosts.set(true)
-            try {
-                chain.proceed()
-            } finally {
-                if (!alreadyChecking) checkingHosts.remove()
-            }
-        }
-    }
-
-    private fun loadSettings(): HookSettings {
-        return runCatching {
             val prefs = getRemotePreferences(ModuleConfig.PREFS_NAME)
+            remotePrefs = prefs
+            prefs.registerOnSharedPreferenceChangeListener(prefChangeListener)
+            val loaded = readSettings(prefs)
+            currentSettings = loaded
+            enabledFlag.set(loaded.enabled)
+        }.onFailure {
+            log(Log.WARN, TAG, "failed to attach RemotePreferences, using defaults", it)
+            val fallback = HookSettings()
+            currentSettings = fallback
+            enabledFlag.set(fallback.enabled)
+        }
+    }
+
+    private fun detachPreferences() {
+        val prefs = remotePrefs ?: return
+        runCatching { prefs.unregisterOnSharedPreferenceChangeListener(prefChangeListener) }
+        remotePrefs = null
+    }
+
+    private fun onPreferencesChanged(key: String?) {
+        val updated = readSettings(remotePrefs)
+        currentSettings = updated
+        enabledFlag.set(updated.enabled)
+        if (activePackage == ModuleConfig.TARGET_PACKAGE) {
+            syncBuildFields(defaultClassLoader, updated)
+        }
+        log(
+            Log.INFO,
+            TAG,
+            "live config synced (pkg=$activePackage, key=$key): " +
+                "enabled=${updated.enabled}, device=${updated.device}, " +
+                "model=${updated.model}, verboseLog=${updated.verboseLog}",
+        )
+    }
+
+    private fun readSettings(prefs: SharedPreferences?): HookSettings {
+        if (prefs == null) return HookSettings()
+        return runCatching {
             val presetId = prefs.getString(ModuleConfig.KEY_PRESET_ID, ModuleConfig.DEFAULT_PRESET_ID)
             val preset = ModuleConfig.findPreset(presetId)
             val isCustom = preset.id == ModuleConfig.PRESET_CUSTOM_ID
@@ -214,12 +397,206 @@ class HookEntry : XposedModule() {
                 verboseLog = prefs.getBoolean(ModuleConfig.KEY_VERBOSE_LOG, false),
             )
         }.getOrElse {
-            log(Log.WARN, TAG, "failed to load RemotePreferences, using defaults", it)
+            log(Log.WARN, TAG, "failed to read RemotePreferences, using defaults", it)
             HookSettings()
         }
     }
 
-    private fun hookSystemProperties(classLoader: ClassLoader, settings: HookSettings) {
+    private fun captureOriginalBuildFields(classLoader: ClassLoader?) {
+        if (!origAndroidCaptured) {
+            runCatching {
+                origAndroidDevice = Build.DEVICE
+                origAndroidModel = Build.MODEL
+                origAndroidProduct = Build.PRODUCT
+                origAndroidCaptured = true
+            }
+        }
+        if (!origMiuiCaptured && classLoader != null) {
+            runCatching {
+                val miuiBuild = findClassOrNull("miui.os.Build", classLoader) ?: return@runCatching
+                val isTabletField = miuiBuild.declaredFields.firstOrNull {
+                    it.name == "IS_TABLET" && Modifier.isStatic(it.modifiers) &&
+                        it.type == Boolean::class.javaPrimitiveType
+                }?.apply { isAccessible = true }
+                val deviceField = miuiBuild.declaredFields.firstOrNull {
+                    it.name == "DEVICE" && Modifier.isStatic(it.modifiers) &&
+                        it.type == String::class.java
+                }?.apply { isAccessible = true }
+                origMiuiIsTablet = isTabletField?.getBoolean(null)
+                origMiuiDevice = deviceField?.get(null) as? String
+                origMiuiCaptured = true
+            }
+        }
+    }
+
+    private fun syncBuildFields(classLoader: ClassLoader?, settings: HookSettings) {
+        if (settings.enabled) {
+            patchAndroidBuild(settings)
+            if (classLoader != null) {
+                patchMiuiBuild(classLoader, settings)
+            }
+        } else {
+            if (origAndroidCaptured) {
+                runCatching {
+                    setStaticField(Build::class.java, "DEVICE", origAndroidDevice)
+                    setStaticField(Build::class.java, "MODEL", origAndroidModel)
+                    setStaticField(Build::class.java, "PRODUCT", origAndroidProduct)
+                    logVerbose(
+                        settings,
+                        "android.os.Build restored: DEVICE=$origAndroidDevice, MODEL=$origAndroidModel, PRODUCT=$origAndroidProduct",
+                    )
+                }.onFailure {
+                    log(Log.ERROR, TAG, "restore android.os.Build failed", it)
+                }
+            }
+            if (origMiuiCaptured && classLoader != null) {
+                runCatching {
+                    val miuiBuild = findClassOrNull("miui.os.Build", classLoader) ?: return@runCatching
+                    origMiuiIsTablet?.let { setStaticField(miuiBuild, "IS_TABLET", it) }
+                    val deviceField = miuiBuild.declaredFields.firstOrNull {
+                        it.name == "DEVICE" && Modifier.isStatic(it.modifiers) &&
+                            it.type == String::class.java
+                    }
+                    if (deviceField != null) {
+                        deviceField.isAccessible = true
+                        deviceField.set(null, origMiuiDevice)
+                    }
+                    logVerbose(settings, "miui.os.Build restored: IS_TABLET=$origMiuiIsTablet, DEVICE=$origMiuiDevice")
+                }.onFailure {
+                    log(Log.ERROR, TAG, "restore miui.os.Build failed", it)
+                }
+            }
+        }
+    }
+
+    private fun hookAssistantPickerLayout(classLoader: ClassLoader, registry: HookRegistry) {
+        runCatching {
+            val picker = classLoader.loadClass(
+                "com.miui.personalassistant.picker.business.home.pages.PickerHomeActivity",
+            )
+            val onCreate = picker.getDeclaredMethod("onCreate", Bundle::class.java)
+            registry.installOrReplace("assistant.picker_layout.onCreate", onCreate) { chain ->
+                val result = chain.proceed()
+                if (enabledFlag.get()) {
+                    fitAssistantPickerToNavigation(chain.thisObject as Activity, enabledFlag)
+                }
+                result
+            }
+        }.onFailure {
+            logVerbose(currentSettings, "assistant picker layout hook unavailable: ${it.javaClass.simpleName}")
+        }
+    }
+
+    private fun hookParsedAssistantMethods(classLoader: ClassLoader, registry: HookRegistry) {
+        val cachedComplete = assistantEditorWidgetLoader != null &&
+            assistantEnvironmentMethod != null &&
+            assistantCheckHostsMethod != null &&
+            assistantIsPhoneMethod != null
+
+        if (!cachedComplete) {
+            runCatching {
+                System.loadLibrary("dexkit")
+                DexKitBridge.create(classLoader, false).use { dex ->
+                    val resolver = AssistantDexResolver(dex, classLoader)
+                    if (assistantEditorWidgetLoader == null) {
+                        runCatching { assistantEditorWidgetLoader = resolver.editorWidgetLoader() }
+                            .onFailure { log(Log.WARN, TAG, "assistant editor widget loader resolve failed: ${it.message}") }
+                    }
+                    if (assistantEnvironmentMethod == null) {
+                        runCatching { assistantEnvironmentMethod = resolver.environment() }
+                            .onFailure { log(Log.WARN, TAG, "assistant request environment resolve failed: ${it.message}") }
+                    }
+                    if (assistantCheckHostsMethod == null || assistantIsPhoneMethod == null) {
+                        runCatching {
+                            val (checkHosts, isPhone) = resolver.widgetHostCapability()
+                            assistantCheckHostsMethod = checkHosts
+                            assistantIsPhoneMethod = isPhone
+                        }.onFailure {
+                            log(Log.WARN, TAG, "assistant widget host capability resolve failed: ${it.message}")
+                        }
+                    }
+                }
+            }.onFailure {
+                log(Log.WARN, TAG, "assistant DEX parsing unavailable", it)
+            }
+        }
+
+        assistantEditorWidgetLoader?.let { loadEditorWidget ->
+            installAssistantHook("editor widget loader") {
+                hookAssistantMamlEditor(classLoader, loadEditorWidget, registry, enabledFlag)
+                loadEditorWidget.toString()
+            }
+        }
+        assistantEnvironmentMethod?.let { buildSignal ->
+            installAssistantHook("request environment") {
+                hookAssistantEnvironment(buildSignal, registry)
+                buildSignal.toString()
+            }
+        }
+        val checkHosts = assistantCheckHostsMethod
+        val isPhone = assistantIsPhoneMethod
+        if (checkHosts != null && isPhone != null) {
+            installAssistantHook("widget host capability") {
+                hookAssistantWidgetHostCapability(checkHosts, isPhone, registry)
+                "$checkHosts -> $isPhone"
+            }
+        }
+    }
+
+    private fun installAssistantHook(label: String, install: () -> String) {
+        runCatching(install).onSuccess { target ->
+            log(Log.INFO, TAG, "assistant DEX resolved $label: $target")
+        }.onFailure {
+            log(Log.WARN, TAG, "assistant $label hook unavailable: ${it.message}")
+        }
+    }
+
+    private fun hookAssistantEnvironment(buildSignal: Method, registry: HookRegistry) {
+        val loggedSignal = AtomicBoolean(false)
+        registry.installOrReplace("assistant.environment.build_signal", buildSignal) { chain ->
+            val signal = chain.proceed() as? JSONObject ?: return@installOrReplace null
+            val settings = currentSettings
+            if (!settings.enabled) return@installOrReplace signal
+            val terminal = signal.optString("terminal")
+            if (terminal == "pad" && signal.has("phoneDevice") && signal.has("phoneModel")) {
+                signal.put("terminal", "phone")
+                signal.put("phoneDevice", settings.device)
+                signal.put("phoneModel", settings.model)
+                if (loggedSignal.compareAndSet(false, true)) {
+                    log(
+                        Log.INFO,
+                        TAG,
+                        "assistant environment: terminal=$terminal -> phone, " +
+                            "device=${settings.device}, model=${settings.model}, Build.DEVICE=${Build.DEVICE}",
+                    )
+                }
+            }
+            signal
+        }
+    }
+
+    private fun hookAssistantWidgetHostCapability(
+        checkHosts: Method,
+        isPhone: Method,
+        registry: HookRegistry,
+    ) {
+        val checkingHosts = ThreadLocal<Boolean>()
+        registry.installOrReplace("assistant.widget_host.is_phone", isPhone) { chain ->
+            if (enabledFlag.get() && checkingHosts.get() == true) true else chain.proceed()
+        }
+        registry.installOrReplace("assistant.widget_host.check_hosts", checkHosts) { chain ->
+            if (!enabledFlag.get()) return@installOrReplace chain.proceed()
+            val alreadyChecking = checkingHosts.get() == true
+            checkingHosts.set(true)
+            try {
+                chain.proceed()
+            } finally {
+                if (!alreadyChecking) checkingHosts.remove()
+            }
+        }
+    }
+
+    private fun hookSystemProperties(classLoader: ClassLoader, registry: HookRegistry) {
         runCatching {
             val sysPropsClass = findClassOrNull("android.os.SystemProperties", classLoader)
                 ?: Class.forName("android.os.SystemProperties")
@@ -227,9 +604,10 @@ class HookEntry : XposedModule() {
             val getOne = sysPropsClass.getDeclaredMethod("get", String::class.java)
             val getTwo = sysPropsClass.getDeclaredMethod("get", String::class.java, String::class.java)
             val stringIntercept: (io.github.libxposed.api.XposedInterface.Chain) -> Any? = { chain ->
+                val settings = currentSettings
                 val key = chain.getArg(0) as? String
                 val original = chain.proceed() as? String
-                if (key == null) {
+                if (!settings.enabled || key == null) {
                     original
                 } else {
                     val spoofed = PropertySpoofer.spoofStringProperty(key, original, settings)
@@ -241,15 +619,17 @@ class HookEntry : XposedModule() {
                     }
                 }
             }
-            hook(getOne).intercept(stringIntercept)
-            hook(getTwo).intercept(stringIntercept)
+            registry.installOrReplace("theme.sysprops.get(String)", getOne, stringIntercept)
+            registry.installOrReplace("theme.sysprops.get(String,String)", getTwo, stringIntercept)
 
             val getInt = sysPropsClass.getDeclaredMethod(
                 "getInt",
                 String::class.java,
                 Int::class.javaPrimitiveType,
             )
-            hook(getInt).intercept { chain ->
+            registry.installOrReplace("theme.sysprops.getInt", getInt) { chain ->
+                val settings = currentSettings
+                if (!settings.enabled) return@installOrReplace chain.proceed()
                 val key = chain.getArg(0) as? String
                 val spoofed = key?.let { PropertySpoofer.spoofIntProperty(it) }
                 if (spoofed != null) {
@@ -265,7 +645,9 @@ class HookEntry : XposedModule() {
                 String::class.java,
                 Boolean::class.javaPrimitiveType,
             )
-            hook(getBoolean).intercept { chain ->
+            registry.installOrReplace("theme.sysprops.getBoolean", getBoolean) { chain ->
+                val settings = currentSettings
+                if (!settings.enabled) return@installOrReplace chain.proceed()
                 val key = chain.getArg(0) as? String
                 val spoofed = key?.let { PropertySpoofer.spoofBooleanProperty(it) }
                 if (spoofed != null) {
@@ -317,7 +699,7 @@ class HookEntry : XposedModule() {
         }
     }
 
-    private fun hookFeatureParser(classLoader: ClassLoader, settings: HookSettings) {
+    private fun hookFeatureParser(classLoader: ClassLoader, registry: HookRegistry) {
         runCatching {
             val featureParser = findClassOrNull("miui.util.FeatureParser", classLoader) ?: run {
                 log(Log.WARN, TAG, "miui.util.FeatureParser not found")
@@ -329,7 +711,9 @@ class HookEntry : XposedModule() {
                 String::class.java,
                 Boolean::class.javaPrimitiveType,
             )
-            hook(getBoolean).intercept { chain ->
+            registry.installOrReplace("theme.feature_parser.getBoolean", getBoolean) { chain ->
+                val settings = currentSettings
+                if (!settings.enabled) return@installOrReplace chain.proceed()
                 val key = chain.getArg(0) as? String
                 val spoofed = key?.let { PropertySpoofer.spoofFeatureBoolean(it) }
                 if (spoofed != null) {
@@ -341,10 +725,11 @@ class HookEntry : XposedModule() {
             }
 
             val getString = featureParser.getDeclaredMethod("getString", String::class.java)
-            hook(getString).intercept { chain ->
+            registry.installOrReplace("theme.feature_parser.getString", getString) { chain ->
+                val settings = currentSettings
                 val key = chain.getArg(0) as? String
                 val original = chain.proceed() as? String
-                if (key == null) {
+                if (!settings.enabled || key == null) {
                     original
                 } else {
                     val spoofed = PropertySpoofer.spoofFeatureString(key, original)
@@ -361,15 +746,17 @@ class HookEntry : XposedModule() {
         }
     }
 
-    private fun hookMiuiPcManager(classLoader: ClassLoader, settings: HookSettings) {
+    private fun hookMiuiPcManager(classLoader: ClassLoader, registry: HookRegistry) {
         runCatching {
             val pcManagerClass = findClassOrNull("android.pc.MiuiPcManager", classLoader) ?: return
             for (methodName in listOf("supportPcMode", "isOnPcMode")) {
                 val method = pcManagerClass.declaredMethods.firstOrNull {
                     it.name == methodName && it.parameterCount == 0
                 } ?: continue
-                hook(method).intercept { false }
-                logVerbose(settings, "MiuiPcManager.$methodName() -> false")
+                registry.installOrReplace("theme.pc_manager.$methodName", method) { chain ->
+                    if (!currentSettings.enabled) chain.proceed() else false
+                }
+                logVerbose(currentSettings, "MiuiPcManager.$methodName() -> false")
             }
         }.onFailure {
             log(Log.ERROR, TAG, "hookMiuiPcManager failed", it)
@@ -382,7 +769,7 @@ class HookEntry : XposedModule() {
      * so inject it into the ApplicationInfo returned to the Theme Store process only.
      * Hooked on framework API (name-stable), not on obfuscated app methods.
      */
-    private fun hookWidgetSupport(settings: HookSettings) {
+    private fun hookWidgetSupport(registry: HookRegistry) {
         runCatching {
             val apm = Class.forName("android.app.ApplicationPackageManager")
             val targets = apm.declaredMethods.filter {
@@ -391,8 +778,11 @@ class HookEntry : XposedModule() {
                     it.parameterTypes[0] == String::class.java
             }
             for (method in targets) {
-                hook(method).intercept { chain ->
+                val hookId = HotReloadHelper.signatureId("theme.widget_support.getApplicationInfo", method)
+                registry.installOrReplace(hookId, method) { chain ->
                     val result = chain.proceed()
+                    val settings = currentSettings
+                    if (!settings.enabled) return@installOrReplace result
                     val pkg = chain.getArg(0) as? String
                     if (result is ApplicationInfo && PropertySpoofer.needsWidgetMetaPatch(pkg)) {
                         val meta = result.metaData ?: Bundle().also { result.metaData = it }
@@ -404,7 +794,7 @@ class HookEntry : XposedModule() {
                     result
                 }
             }
-            logVerbose(settings, "hooked ApplicationPackageManager.getApplicationInfo x${targets.size}")
+            logVerbose(currentSettings, "hooked ApplicationPackageManager.getApplicationInfo x${targets.size}")
         }.onFailure {
             log(Log.ERROR, TAG, "hookWidgetSupport failed", it)
         }
@@ -414,8 +804,7 @@ class HookEntry : XposedModule() {
      * Signature-based fallback for miuix.os.DeviceHelper to bypass obfuscated method names
      * (e.g. `k(Context): Int` in 11.6.7.0 / 91.2.1.0-HD). Rewrites TABLET (2) -> PHONE (1).
      */
-    private fun hookMiuixDeviceHelper(classLoader: ClassLoader, settings: HookSettings) {
-        if (!installedDeviceHelper.compareAndSet(false, true)) return
+    private fun hookMiuixDeviceHelper(classLoader: ClassLoader, registry: HookRegistry) {
         runCatching {
             val helperClass = findClassOrNull("miuix.os.DeviceHelper", classLoader) ?: return
             val method = helperClass.declaredMethods.firstOrNull {
@@ -425,16 +814,17 @@ class HookEntry : XposedModule() {
                     it.returnType == Int::class.javaPrimitiveType
             } ?: return
 
-            hook(method).intercept { chain ->
+            registry.installOrReplace("theme.miuix.device_helper", method) { chain ->
                 val result = chain.proceed()
-                if (result == 2) {
+                val settings = currentSettings
+                if (settings.enabled && result == 2) {
                     logVerbose(settings, "miuix.os.DeviceHelper.${method.name}(Context): 2 -> 1")
                     1
                 } else {
                     result
                 }
             }
-            logVerbose(settings, "hooked miuix.os.DeviceHelper.${method.name}(Context): Int")
+            logVerbose(currentSettings, "hooked miuix.os.DeviceHelper.${method.name}(Context): Int")
         }.onFailure {
             log(Log.WARN, TAG, "hookMiuixDeviceHelper skipped: ${it.message}")
         }
@@ -444,8 +834,7 @@ class HookEntry : XposedModule() {
      * Rewrites problematic Xiaomi Theme Store CDN thumbnail URLs in GlideUrl(String, Headers)
      * before network fetch to avoid HTTP 502 on tablet widths (e.g. w1880q100, w859q90).
      */
-    private fun hookWallpaperThumbnailUrls(classLoader: ClassLoader, settings: HookSettings) {
-        if (!installedWallpaperUrlHook.compareAndSet(false, true)) return
+    private fun hookWallpaperThumbnailUrls(classLoader: ClassLoader, registry: HookRegistry) {
         runCatching {
             val glideUrlClass = findClassOrNull("com.bumptech.glide.load.model.GlideUrl", classLoader) ?: return
             val ctor = glideUrlClass.declaredConstructors.firstOrNull {
@@ -453,7 +842,9 @@ class HookEntry : XposedModule() {
             } ?: return
             val loggedFirstRewrite = AtomicBoolean(false)
 
-            hook(ctor).intercept { chain ->
+            registry.installOrReplace("theme.wallpaper.glide_url_ctor", ctor) { chain ->
+                val settings = currentSettings
+                if (!settings.enabled) return@installOrReplace chain.proceed()
                 val original = chain.getArg(0) as? String
                 val rewritten = WallpaperUrlRewriter.rewrite(original)
                 if (rewritten != null) {
@@ -480,8 +871,7 @@ class HookEntry : XposedModule() {
      * retry the fetch directly against the static `/download/` object endpoint.
      * Members are resolved strictly by parameter/field types to survive R8 obfuscation.
      */
-    private fun hookGlideOkHttpFallback(classLoader: ClassLoader, settings: HookSettings) {
-        if (!installedGlideFallbackHook.compareAndSet(false, true)) return
+    private fun hookGlideOkHttpFallback(classLoader: ClassLoader, registry: HookRegistry) {
         runCatching {
             val fetcherClass = findClassOrNull(
                 "com.bumptech.glide.integration.okhttp3.OkHttpStreamFetcher",
@@ -541,10 +931,12 @@ class HookEntry : XposedModule() {
             val defaultPriority = priorityClass.enumConstants?.firstOrNull()
             val loggedFirstFallback = AtomicBoolean(false)
 
-            hook(onResponse).intercept { chain ->
-                val fetcher = chain.thisObject ?: return@intercept chain.proceed()
+            registry.installOrReplace("theme.wallpaper.okhttp_on_response", onResponse) { chain ->
+                val settings = currentSettings
+                if (!settings.enabled) return@installOrReplace chain.proceed()
+                val fetcher = chain.thisObject ?: return@installOrReplace chain.proceed()
                 val call = chain.getArg(0)
-                val response = chain.getArg(1) ?: return@intercept chain.proceed()
+                val response = chain.getArg(1) ?: return@installOrReplace chain.proceed()
                 val code = responseCodeField.getInt(response)
                 if (code in 500..599 && callField.get(fetcher) === call) {
                     val callback = callbackField.get(fetcher)
@@ -575,7 +967,7 @@ class HookEntry : XposedModule() {
                             logVerbose(settings, "Glide HTTP $code fallback -> $fallbackUrl")
                         }
                         loadData.invoke(fetcher, defaultPriority, callback)
-                        return@intercept null
+                        return@installOrReplace null
                     }
                 }
                 chain.proceed()
@@ -586,10 +978,10 @@ class HookEntry : XposedModule() {
         }
     }
 
-    private fun hookApplicationVerification(classLoader: ClassLoader) {
+    private fun hookApplicationVerification(classLoader: ClassLoader, registry: HookRegistry) {
         runCatching {
             val onCreate = Application::class.java.getDeclaredMethod("onCreate")
-            hook(onCreate).intercept { chain ->
+            registry.installOrReplace("theme.app.onCreate_verify", onCreate) { chain ->
                 val result = chain.proceed()
                 if (loggedVerification.compareAndSet(false, true)) {
                     logVerificationState(classLoader)
@@ -628,7 +1020,7 @@ class HookEntry : XposedModule() {
         log(
             Log.INFO,
             TAG,
-            "verify: miui.os.Build.IS_TABLET=$isTablet, " +
+            "verify: enabled=${currentSettings.enabled}, miui.os.Build.IS_TABLET=$isTablet, " +
                 "Build.DEVICE=${Build.DEVICE}, Build.MODEL=${Build.MODEL}, " +
                 "ro.build.characteristics=$characteristics, " +
                 "ro.product.mod_device=$modDevice, " +

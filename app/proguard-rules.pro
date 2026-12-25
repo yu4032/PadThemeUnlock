@@ -4,11 +4,11 @@
 # Keep Xposed module entry point and libxposed API subclasses
 -keep class com.hellovoid.padthemeunlock.xposed.HookEntry {
     public <init>();
-    public void on*(...);
+    public * on*(...);
 }
 -keep public class * extends io.github.libxposed.api.XposedModule {
     public <init>();
-    public void on*(...);
+    public * on*(...);
 }
 
 # Keep libxposed service provider, helper, and AIDL binder interfaces
