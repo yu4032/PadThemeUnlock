@@ -6,6 +6,20 @@ import org.junit.Test
 class BigIconConfigPublisherTest {
 
     @Test
+    fun memlockReadbackRequiresTheActualLauncher() {
+        assertEquals(false, BigIconConfigPublisher.isLauncherMemlockReady(
+            "MEMLOCK pid=10 role=spawner soft=4194304 hard=4194304 ready=1\n" +
+                "MEMLOCK pid=20 role=launcher soft=65536 hard=65536 ready=0",
+        ))
+        assertEquals(true, BigIconConfigPublisher.isLauncherMemlockReady(
+            "MEMLOCK pid=20 role=launcher soft=4194304 hard=4194304 ready=1",
+        ))
+        assertEquals(false, BigIconConfigPublisher.isLauncherMemlockReady(
+            "MEMLOCK_RAISE_FAILED pid=20 hard",
+        ))
+    }
+
+    @Test
     fun formatConf_disabledClearsAlignAndTitle() {
         assertEquals(
             "enabled=0\n",

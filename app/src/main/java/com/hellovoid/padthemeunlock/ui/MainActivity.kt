@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hellovoid.padthemeunlock.BuildConfig
 import com.hellovoid.padthemeunlock.config.BigIconConfigPublisher
+import com.hellovoid.padthemeunlock.config.BigIconMemlockBootReceiver
 import com.hellovoid.padthemeunlock.config.ModuleConfig
 import com.hellovoid.padthemeunlock.service.XposedServiceHolder
 import io.github.libxposed.service.HookedTarget
@@ -160,7 +161,10 @@ private fun PadThemeUnlockScreen() {
                 BigIconConfigPublisher.publish(masterOn && biOn, align, title)
             }
             if (result.ok) {
-                if (notifyOnSuccess) {
+                BigIconMemlockBootReceiver.setEnabled(context, masterOn && biOn)
+                if (masterOn && biOn && !result.memlockReady) {
+                    showToast(context, "大图标配置已写入，但锁页额度未确认")
+                } else if (notifyOnSuccess) {
                     showToast(
                         context,
                         if (masterOn && biOn) {
@@ -311,15 +315,17 @@ private fun PadThemeUnlockScreen() {
                                             bigIconAlignIcon,
                                             bigIconTitleEnabled,
                                         )
-                                        val rst = if (pub.ok) BigIconConfigPublisher.restartLauncher() else false
+                                        if (pub.ok) BigIconMemlockBootReceiver.setEnabled(context, enabled && bigIconEnabled)
+                                        val rst = if (pub.ok) BigIconConfigPublisher.restartLauncher(enabled && bigIconEnabled) else null
                                         pub.ok to rst
                                     }
                                     showToast(
                                         context,
                                         when {
                                             !pubOk -> "写入桌面配置失败，请确认已授予本应用 Root 权限"
-                                            restarted -> "已重启系统桌面"
-                                            else -> "重启系统桌面失败，请确认已授予 Root 权限"
+                                            restarted?.restarted != true -> "重启系统桌面失败，请确认已授予 Root 权限"
+                                            restarted?.memlockReady == false -> "已重启桌面，但锁页额度未确认"
+                                            else -> "已重启系统桌面"
                                         },
                                     )
                                 }
