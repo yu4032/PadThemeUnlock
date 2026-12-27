@@ -1,0 +1,415 @@
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define LD_BIG_ICON_UNLOCK_HOST_TEST 1
+#include "big_icon_unlock.h"
+
+static void put32(uint8_t *buf, size_t off, uint32_t v)
+{
+    memcpy(buf + off, &v, sizeof v);
+}
+
+static uint32_t enc_adrp(uint32_t rd, uintptr_t pc, uintptr_t target)
+{
+    int64_t diff = (int64_t)((target & ~(uintptr_t)0xfffu) - (pc & ~(uintptr_t)0xfffu));
+    int64_t pages = diff >> 12;
+    uint32_t u = (uint32_t)(pages & 0x1fffff);
+    uint32_t immlo = u & 0x3u;
+    uint32_t immhi = (u >> 2) & 0x7ffffu;
+    return 0x90000000u | (immlo << 29) | (immhi << 5) | (rd & 0x1fu);
+}
+
+static uint32_t enc_add_imm(uint32_t rd, uint32_t rn, uint32_t imm12)
+{
+    return 0x91000000u | ((imm12 & 0xfffu) << 10) | ((rn & 0x1fu) << 5) | (rd & 0x1fu);
+}
+
+static void test_conf_parser(void)
+{
+    struct ld_big_icon_conf c;
+    assert(ld_big_icon_parse_conf(NULL, 0) == 0);
+    assert(ld_big_icon_parse_conf("", 0) == 0);
+    assert(ld_big_icon_parse_conf("enabled=0\n", 10) == 0);
+    assert(ld_big_icon_parse_conf("enabled=1", 9) == 1);
+    assert(ld_big_icon_parse_conf("enabled=1\n", 10) == 1);
+    assert(ld_big_icon_parse_conf("# comment\nenabled=1\r\n\n", 22) == 1);
+    assert(ld_big_icon_parse_conf("enabled=2\n", 10) == 0);
+    assert(ld_big_icon_parse_conf("enabled=1\nenabled=0\n", 20) == 0);
+    assert(ld_big_icon_parse_conf("enabled=1\nfoo=bar\n", 18) == 0);
+    assert(ld_big_icon_parse_conf("enabled=1\0", 10) == 0);
+
+    /* enabled=1 alone -> fill mode, title hidden */
+    assert(ld_big_icon_parse_conf_ex("enabled=1\n", 10, &c) == 1);
+    assert(c.enabled == 1 && c.align_icon == 0 && c.title_enabled == 0);
+
+    /* Fill mode forces title_enabled=0 */
+    const char *fill_with_title = "enabled=1\nalign_icon=0\ntitle_enabled=1\n";
+    assert(ld_big_icon_parse_conf_ex(fill_with_title, strlen(fill_with_title), &c) == 1);
+    assert(c.enabled == 1 && c.align_icon == 0 && c.title_enabled == 0);
+
+    /* Aligned mode with title shown */
+    const char *align_title = "enabled=1\nalign_icon=1\ntitle_enabled=1\n";
+    assert(ld_big_icon_parse_conf_ex(align_title, strlen(align_title), &c) == 1);
+    assert(c.enabled == 1 && c.align_icon == 1 && c.title_enabled == 1);
+
+    /* Aligned mode with title hidden */
+    const char *align_no_title = "enabled=1\nalign_icon=1\ntitle_enabled=0\n";
+    assert(ld_big_icon_parse_conf_ex(align_no_title, strlen(align_no_title), &c) == 1);
+    assert(c.enabled == 1 && c.align_icon == 1 && c.title_enabled == 0);
+
+    /* Disabled forces both off */
+    const char *dis = "enabled=0\nalign_icon=1\ntitle_enabled=1\n";
+    assert(ld_big_icon_parse_conf_ex(dis, strlen(dis), &c) == 0);
+    assert(c.enabled == 0 && c.align_icon == 0 && c.title_enabled == 0);
+
+    /* Missing enabled or duplicate align_icon -> fail closed */
+    const char *no_en = "align_icon=1\ntitle_enabled=1\n";
+    assert(ld_big_icon_parse_conf_ex(no_en, strlen(no_en), &c) == 0);
+    assert(c.enabled == 0 && c.align_icon == 0 && c.title_enabled == 0);
+    const char *dup_al = "enabled=1\nalign_icon=1\nalign_icon=0\n";
+    assert(ld_big_icon_parse_conf_ex(dup_al, strlen(dup_al), &c) == 0);
+    assert(c.enabled == 0 && c.align_icon == 0 && c.title_enabled == 0);
+}
+
+static void write_rust_fn(uint8_t *text, uintptr_t text_va, size_t base, uintptr_t str_va)
+{
+    put32(text, base + 0x00, 0xd10303ffu); /* sub sp, sp, #0xc0 */
+    put32(text, base + 0x04, 0xa9097bfdu); /* stp x29, x30, [sp, #0x90] */
+    put32(text, base + 0x60, 0x528d2e4au); /* "ri" */
+    put32(text, base + 0x64, 0x72acaecau); /* "ve" */
+    put32(text, base + 0x80, 0x528d6e6au); /* "sk" */
+    put32(text, base + 0x9c, 0x71003a7fu); /* cmp w19, #0xe */
+    put32(text, base + 0xc0, enc_adrp(0, text_va + base + 0xc0, str_va));
+    put32(text, base + 0xc4, enc_add_imm(0, 0, (uint32_t)(str_va & 0xfffu)));
+}
+
+static void test_rust_resolver(void)
+{
+    static const char kStr[] = "is_support_big_icon_inner: result=";
+    uint8_t rodata[0x1000];
+    uint8_t text[0x1000];
+    memset(rodata, 0, sizeof rodata);
+    memset(text, 0, sizeof text);
+
+    const uintptr_t ro_va = 0x100000;
+    const uintptr_t text_va = 0x500000;
+    const size_t str_off = 0x39b;
+    rodata[str_off] = (uint8_t)(sizeof(kStr) - 1u);
+    memcpy(rodata + str_off + 1u, kStr, sizeof(kStr) - 1u);
+
+    /* Exact match with length-prefixed literal */
+    write_rust_fn(text, text_va, 0x100, ro_va + str_off);
+    assert(ld_big_icon_find_rust_support_fn(text, sizeof text, text_va,
+                                            rodata, sizeof rodata, ro_va) == text_va + 0x100);
+
+    /* Exact match with direct string address */
+    memset(text, 0, sizeof text);
+    write_rust_fn(text, text_va, 0x140, ro_va + str_off + 1u);
+    assert(ld_big_icon_find_rust_support_fn(text, sizeof text, text_va,
+                                            rodata, sizeof rodata, ro_va) == text_va + 0x140);
+
+    /* Wrong string -> fail closed */
+    rodata[str_off + 1u] = 'X';
+    assert(ld_big_icon_find_rust_support_fn(text, sizeof text, text_va,
+                                            rodata, sizeof rodata, ro_va) == 0);
+    rodata[str_off + 1u] = 'i';
+
+    /* Duplicate match -> fail closed */
+    write_rust_fn(text, text_va, 0x400, ro_va + str_off);
+    assert(ld_big_icon_find_rust_support_fn(text, sizeof text, text_va,
+                                            rodata, sizeof rodata, ro_va) == 0);
+}
+
+static void write_dart_fn(uint8_t *text, size_t base)
+{
+    static const uint32_t kTail[7] = {
+        0xf85f83a1u, 0x36200081u, 0xf85e83a1u, 0x36200041u,
+        0x910082c0u, 0xf81f83a0u, 0xb801b040u,
+    };
+    put32(text, base + 0x00, 0xa9bf79fdu);
+    put32(text, base + 0x04, 0xaa0f03fdu);
+    memcpy(text + base + 0x100, kTail, sizeof kTail);
+}
+
+static void test_dart_resolver(void)
+{
+    uint8_t text[0x1000];
+    memset(text, 0, sizeof text);
+    const uintptr_t text_va = 0x900000;
+
+    write_dart_fn(text, 0x200);
+    assert(ld_big_icon_find_dart_support_fn(text, sizeof text, text_va) == text_va + 0x200);
+
+    /* Duplicate match -> fail closed */
+    write_dart_fn(text, 0x600);
+    assert(ld_big_icon_find_dart_support_fn(text, sizeof text, text_va) == 0);
+}
+
+static uint32_t enc_bl(uintptr_t pc, uintptr_t target)
+{
+    int64_t diff = (int64_t)target - (int64_t)pc;
+    uint32_t imm26 = (uint32_t)((diff >> 2) & 0x03ffffffu);
+    return 0x94000000u | imm26;
+}
+
+static void write_launcher_icon_height_stub(uint8_t *text, size_t base, uint32_t info_off)
+{
+    put32(text, base + 0x00, 0xa9bf79fdu);
+    put32(text, base + 0x04, 0xaa0f03fdu);
+    put32(text, base + 0x10, 0xd2800011u | ((info_off & 0xffffu) << 5)); /* movz x17, #info_off */
+    put32(text, base + 0x14, 0xb8716820u);                                /* ldr w0, [x1, x17] */
+}
+
+static void write_pad_icon_builder_fn(uint8_t *text, size_t base, size_t callee_base, uint32_t sel)
+{
+    static const uint32_t kHead[8] = {
+        0xa9bf79fdu, 0xaa0f03fdu, 0xd10061efu, 0xf9400fa0u,
+        0xb8417002u, 0x8b1c8042u, 0xf9400ba1u, 0xf81f83a2u,
+    };
+    static const uint32_t kMid[9] = {
+        0xf85f83a0u, 0xfc1e83a0u, 0xb840f001u, 0x8b1c8021u,
+        0xb8413002u, 0x8b1c8042u, 0xf85ff020u, 0xd34c7c00u,
+        0xf9400ba3u,
+    };
+    memcpy(text + base, kHead, sizeof kHead);
+    put32(text, base + 8u * 4u, enc_bl(base + 8u * 4u, callee_base));
+    memcpy(text + base + 9u * 4u, kMid, sizeof kMid);
+    put32(text, base + 18u * 4u, 0x9100001eu | ((sel & 0xfffu) << 10));
+    put32(text, base + 19u * 4u, 0xf87e7abeu);
+    put32(text, base + 20u * 4u, 0xd63f03c0u);
+}
+
+static void test_pad_icon_builder_resolver(void)
+{
+    uint8_t text[0x2000];
+    memset(text, 0, sizeof text);
+    const uintptr_t text_va = 0x926940;
+    uint32_t sel = 0, info_off = 0;
+
+    write_launcher_icon_height_stub(text, 0x100, 0x15b);
+    write_pad_icon_builder_fn(text, 0x400, 0x100, 0xdbf);
+
+    assert(ld_big_icon_find_pad_icon_builder_fn(text, sizeof text, text_va,
+                                                &sel, &info_off) == text_va + 0x400);
+    assert(sel == 0xdbf);
+    assert(info_off == 0x15b);
+
+    /* Corrupt callee ldr -> fail closed */
+    put32(text, 0x114, 0xd503201fu);
+    assert(ld_big_icon_find_pad_icon_builder_fn(text, sizeof text, text_va,
+                                                &sel, &info_off) == 0);
+    put32(text, 0x114, 0xb8716820u);
+
+    /* Duplicate match -> fail closed */
+    write_pad_icon_builder_fn(text, 0x800, 0x100, 0xdbf);
+    assert(ld_big_icon_find_pad_icon_builder_fn(text, sizeof text, text_va,
+                                                &sel, &info_off) == 0);
+}
+
+static void write_notitle_icon_builder_fn(uint8_t *text, size_t base, size_t c1, size_t c2, uint32_t sel)
+{
+    static const uint32_t kHead[8] = {
+        0xa9bf79fdu, 0xaa0f03fdu, 0xd10081efu, 0xf9400fa0u,
+        0xb8417002u, 0x8b1c8042u, 0xf9400ba1u, 0xf81f83a2u,
+    };
+    static const uint32_t kTail[8] = {
+        0xf85f83a0u, 0xb840f001u, 0x8b1c8021u, 0xb8413002u,
+        0x8b1c8042u, 0xf85ff020u, 0xd34c7c00u, 0xf9400ba3u,
+    };
+    memcpy(text + base, kHead, sizeof kHead);
+    put32(text, base + 8u * 4u, enc_bl(base + 8u * 4u, c1));
+    put32(text, base + 9u * 4u, 0xf9400ba1u);
+    put32(text, base + 10u * 4u, 0xfc1e83a0u);
+    put32(text, base + 11u * 4u, enc_bl(base + 11u * 4u, c2));
+    put32(text, base + 12u * 4u, 0xfc1e03a0u);
+    memcpy(text + base + 22u * 4u, kTail, sizeof kTail);
+    put32(text, base + 30u * 4u, 0x9100001eu | ((sel & 0xfffu) << 10));
+    put32(text, base + 31u * 4u, 0xf87e7abeu);
+    put32(text, base + 32u * 4u, 0xd63f03c0u);
+}
+
+static void test_notitle_icon_builder_resolver(void)
+{
+    uint8_t text[0x2000];
+    memset(text, 0, sizeof text);
+    const uintptr_t text_va = 0x926940;
+    uint32_t sel = 0;
+
+    write_notitle_icon_builder_fn(text, 0x400, 0x100, 0x180, 0xdbf);
+    assert(ld_big_icon_find_notitle_icon_builder_fn(text, sizeof text, text_va,
+                                                    &sel) == text_va + 0x400);
+    assert(sel == 0xdbf);
+
+    /* Duplicate match -> fail closed */
+    write_notitle_icon_builder_fn(text, 0x900, 0x100, 0x180, 0xdbf);
+    assert(ld_big_icon_find_notitle_icon_builder_fn(text, sizeof text, text_va,
+                                                    &sel) == 0);
+}
+
+static void write_show_title_fn(uint8_t *text, size_t base)
+{
+    static const uint32_t kHead[7] = {
+        0xa9bf79fdu, 0xaa0f03fdu, 0xd10041efu, 0xaa0203e0u,
+        0xf81f83a2u, 0xaa0103e2u, 0xaa0303e1u,
+    };
+    memcpy(text + base, kHead, sizeof kHead);
+    put32(text, base + 7u * 4u, enc_bl(base + 7u * 4u, base + 0x200u));
+    put32(text, base + 8u * 4u, 0x36200080u);
+    put32(text, base + 9u * 4u, 0xf85f83a1u);
+    put32(text, base + 10u * 4u, enc_bl(base + 10u * 4u, base + 0x240u));
+    put32(text, base + 11u * 4u, 0x37200380u);
+    put32(text, base + 33u * 4u, 0x910082c1u);
+    put32(text, base + 39u * 4u, 0x9100c2c0u);
+    put32(text, base + 40u * 4u, 0xaa1d03efu);
+    put32(text, base + 41u * 4u, 0xa8c179fdu);
+    put32(text, base + 42u * 4u, 0xd65f03c0u);
+}
+
+static void test_show_title_resolver(void)
+{
+    uint8_t text[0x2000];
+    memset(text, 0, sizeof text);
+    const uintptr_t text_va = 0x926940;
+    write_show_title_fn(text, 0x300);
+    assert(ld_big_icon_find_show_title_fn(text, sizeof text, text_va) == text_va + 0x300);
+    write_show_title_fn(text, 0x800);
+    assert(ld_big_icon_find_show_title_fn(text, sizeof text, text_va) == 0);
+}
+
+static void write_pad_text_builder_fn(uint8_t *text, size_t base, size_t callee_base, uint32_t shrink_pp)
+{
+    static const uint32_t kHead[10] = {
+        0xa9bf79fdu, 0xaa0f03fdu, 0xd10021efu, 0xf9400fa0u,
+        0xb8417003u, 0x8b1c8063u, 0xf81f83a3u, 0xb840f061u,
+        0x8b1c8021u, 0xf9400ba2u,
+    };
+    static const uint32_t kMid[6] = {
+        0xf85f83a0u, 0xb840f001u, 0x8b1c8021u, 0xb8413002u,
+        0x8b1c8042u, 0xf9400ba3u,
+    };
+    memcpy(text + base, kHead, sizeof kHead);
+    put32(text, base + 10u * 4u, enc_bl(base + 10u * 4u, callee_base));
+    memcpy(text + base + 11u * 4u, kMid, sizeof kMid);
+    put32(text, base + 17u * 4u, enc_bl(base + 17u * 4u, callee_base));
+    put32(text, base + 18u * 4u, 0xaa1d03efu);
+    put32(text, base + 19u * 4u, 0xa8c179fdu);
+    put32(text, base + 20u * 4u, 0xd65f03c0u);
+
+    put32(text, callee_base + 0x7cu, 0x37200380u);
+    put32(text, callee_base + 0x80u, 0xf9400360u | (((shrink_pp / 8u) & 0xfffu) << 10));
+    put32(text, callee_base + 0x84u, 0xaa1d03efu);
+}
+
+static void test_pad_text_builder_resolver(void)
+{
+    uint8_t text[0x2000];
+    memset(text, 0, sizeof text);
+    const uintptr_t text_va = 0x926940;
+    uint32_t shrink = 0;
+    write_pad_text_builder_fn(text, 0x400, 0x100, 0x63f0);
+    assert(ld_big_icon_find_pad_text_builder_fn(text, sizeof text, text_va, &shrink) == text_va + 0x400);
+    assert(shrink == 0x63f0);
+    write_pad_text_builder_fn(text, 0x800, 0x100, 0x63f0);
+    assert(ld_big_icon_find_pad_text_builder_fn(text, sizeof text, text_va, &shrink) == 0);
+}
+
+static void write_width_and_meta(uint8_t *text, size_t w_base, size_t get_item_sz,
+                                 size_t get_grid, size_t rx_val)
+{
+    put32(text, w_base + 0x00u, 0xa9bf79fdu);
+    put32(text, w_base + 0x04u, 0xaa0f03fdu);
+    put32(text, w_base + 0x08u, 0xd10081efu);
+    put32(text, w_base + 0x0cu, 0xaa0103e4u);
+    put32(text, w_base + 0x10u, 0xf81f83a1u);
+    put32(text, w_base + 0x14u, 0xd2802b71u);
+    put32(text, w_base + 0x18u, 0xb8716880u);
+    put32(text, w_base + 0x1cu, 0x8b1c8000u);
+    put32(text, w_base + 0x20u, 0xf841f002u);
+    put32(text, w_base + 0x24u, 0xf8427003u);
+    put32(text, w_base + 0x28u, 0x937f7840u);
+    put32(text, w_base + 0x2cu, 0xeb80045fu);
+    put32(text, w_base + 0x64u, enc_bl(w_base + 0x64u, get_item_sz));
+    put32(text, w_base + 0x68u, 0xb840b001u);
+    put32(text, w_base + 0x6cu, 0x8b1c8021u);
+    put32(text, w_base + 0x70u, 0xf85f83a0u);
+    put32(text, w_base + 0x74u, 0xf81f03a1u);
+
+    put32(text, get_item_sz + 0xbcu, enc_bl(get_item_sz + 0xbcu, get_grid));
+    put32(text, get_item_sz + 0xc8u, 0xfc42b001u); /* cell_w = 0x2b */
+    put32(text, get_item_sz + 0xd0u, 0xfc433002u); /* cell_h = 0x33 */
+    put32(text, get_item_sz + 0x2f4u, 0xb846b040u); /* icons = 0x6b */
+    put32(text, get_item_sz + 0x2f8u, 0x8b1c8000u);
+    put32(text, get_item_sz + 0x2fcu, 0xfc417001u); /* icon_sz = 0x17 */
+
+    put32(text, get_grid + 0x0cu, 0xf9403f40u);
+    put32(text, get_grid + 0x10u, 0xf957f400u); /* thr off = 0x2fe8 */
+    put32(text, get_grid + 0x4cu, 0xb842f001u); /* rx_grid = 0x2f */
+    put32(text, get_grid + 0x50u, 0x8b1c8021u);
+    put32(text, get_grid + 0x54u, enc_bl(get_grid + 0x54u, rx_val));
+
+    put32(text, rx_val + 0x3cu, 0xb8413020u); /* rx_val = 0x13 */
+    put32(text, rx_val + 0x40u, 0x8b1c8000u);
+}
+
+static void write_height_fn(uint8_t *text, size_t h_base)
+{
+    put32(text, h_base + 0x00u, 0xa9bf79fdu);
+    put32(text, h_base + 0x04u, 0xaa0f03fdu);
+    put32(text, h_base + 0x08u, 0xd10061efu);
+    put32(text, h_base + 0x0cu, 0xaa0103e4u);
+    put32(text, h_base + 0x10u, 0xf81f83a1u);
+    put32(text, h_base + 0x14u, 0xd2802b71u);
+    put32(text, h_base + 0x18u, 0xb8716880u);
+    put32(text, h_base + 0x1cu, 0x8b1c8000u);
+    put32(text, h_base + 0x20u, 0xf841f002u);
+    put32(text, h_base + 0x24u, 0xf8427003u);
+    put32(text, h_base + 0x28u, 0x937f7840u);
+    put32(text, h_base + 0x2cu, 0xeb80045fu);
+    put32(text, h_base + 0xdcu, 0x1e603822u);
+    put32(text, h_base + 0xe0u, 0xf85f83a1u);
+    put32(text, h_base + 0xe4u, 0xb84d3022u);
+    put32(text, h_base + 0xe8u, 0x8b1c8042u);
+    put32(text, h_base + 0xecu, 0xf9402370u);
+}
+
+static void test_width_height_resolvers(void)
+{
+    uint8_t text[0x2000];
+    memset(text, 0, sizeof text);
+    const uintptr_t text_va = 0x926940;
+    struct ld_bi_grid_meta m;
+    memset(&m, 0, sizeof m);
+
+    write_width_and_meta(text, 0x100, 0x400, 0x900, 0xb00);
+    assert(ld_big_icon_find_width_site(text, sizeof text, text_va, 0x15b, &m) == text_va + 0x168);
+    assert(ld_big_icon_find_width_site(text, sizeof text, text_va, 0x143, &m) == 0);
+    assert(m.grid_ctrl_thr_off == 0x2fe8);
+    assert(m.rx_grid_off == 0x2f);
+    assert(m.rx_val_off == 0x13);
+    assert(m.cell_w_off == 0x2b);
+    assert(m.cell_h_off == 0x33);
+    assert(m.icons_off == 0x6b);
+    assert(m.icon_sz_off == 0x17);
+
+    write_height_fn(text, 0xd00);
+    assert(ld_big_icon_find_height_site(text, sizeof text, text_va, 0x15b) == text_va + 0xde0);
+    assert(ld_big_icon_find_height_site(text, sizeof text, text_va, 0x143) == 0);
+    write_height_fn(text, 0x1100);
+    assert(ld_big_icon_find_height_site(text, sizeof text, text_va, 0x15b) == 0);
+}
+
+int main(void)
+{
+    test_conf_parser();
+    test_rust_resolver();
+    test_dart_resolver();
+    test_pad_icon_builder_resolver();
+    test_notitle_icon_builder_resolver();
+    test_show_title_resolver();
+    test_pad_text_builder_resolver();
+    test_width_height_resolvers();
+    printf("PASS big_icon_unlock_test\n");
+    return 0;
+}

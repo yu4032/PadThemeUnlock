@@ -30,6 +30,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,10 +41,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hellovoid.padthemeunlock.BuildConfig
+import com.hellovoid.padthemeunlock.config.BigIconConfigPublisher
 import com.hellovoid.padthemeunlock.config.ModuleConfig
 import com.hellovoid.padthemeunlock.service.XposedServiceHolder
 import io.github.libxposed.service.HookedTarget
 import io.github.libxposed.service.XposedService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.HorizontalDivider
@@ -86,6 +91,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun PadThemeUnlockScreen() {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val xposedService by XposedServiceHolder.service.collectAsState()
     val scopeList by XposedServiceHolder.scopeList.collectAsState()
     val runningTargets by XposedServiceHolder.runningTargets.collectAsState()
@@ -96,6 +102,9 @@ private fun PadThemeUnlockScreen() {
 
     var enabled by remember { mutableStateOf(true) }
     var verboseLog by remember { mutableStateOf(false) }
+    var bigIconEnabled by remember { mutableStateOf(false) }
+    var bigIconAlignIcon by remember { mutableStateOf(true) }
+    var bigIconTitleEnabled by remember { mutableStateOf(true) }
     var selectedPresetIndex by remember { mutableStateOf(0) }
     var deviceInput by remember { mutableStateOf(ModuleConfig.DEFAULT_DEVICE) }
     var modelInput by remember { mutableStateOf(ModuleConfig.DEFAULT_MODEL) }
@@ -109,6 +118,9 @@ private fun PadThemeUnlockScreen() {
 
         enabled = sp.getBoolean(ModuleConfig.KEY_ENABLED, true)
         verboseLog = sp.getBoolean(ModuleConfig.KEY_VERBOSE_LOG, false)
+        bigIconEnabled = sp.getBoolean(ModuleConfig.KEY_BIG_ICON_ENABLED, false)
+        bigIconAlignIcon = sp.getBoolean(ModuleConfig.KEY_BIG_ICON_ALIGN_ICON, true)
+        bigIconTitleEnabled = sp.getBoolean(ModuleConfig.KEY_BIG_ICON_TITLE_ENABLED, true)
 
         val savedPresetId = sp.getString(ModuleConfig.KEY_PRESET_ID, ModuleConfig.DEFAULT_PRESET_ID)
         val idx = ModuleConfig.DEVICE_PRESETS.indexOfFirst { it.id == savedPresetId }.coerceAtLeast(0)
@@ -134,6 +146,35 @@ private fun PadThemeUnlockScreen() {
     val hasTargetScope = ModuleConfig.TARGET_PACKAGE in scopeList
     val hasDownloadsScope = ModuleConfig.DOWNLOADS_PACKAGE in scopeList
     val hasAssistantScope = ModuleConfig.ASSISTANT_PACKAGE in scopeList
+    val hasLauncherScope = ModuleConfig.LAUNCHER_PACKAGE in scopeList
+
+    fun publishBigIcon(
+        masterOn: Boolean,
+        biOn: Boolean,
+        align: Boolean,
+        title: Boolean,
+        notifyOnSuccess: Boolean = true,
+    ) {
+        coroutineScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                BigIconConfigPublisher.publish(masterOn && biOn, align, title)
+            }
+            if (result.ok) {
+                if (notifyOnSuccess) {
+                    showToast(
+                        context,
+                        if (masterOn && biOn) {
+                            "大图标配置已写入，重启系统桌面后生效"
+                        } else {
+                            "已关闭桌面大图标，重启系统桌面后生效"
+                        },
+                    )
+                }
+            } else {
+                showToast(context, "写入桌面配置失败，请确认已授予本应用 Root 权限")
+            }
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -163,6 +204,7 @@ private fun PadThemeUnlockScreen() {
                     hasTargetScope = hasTargetScope,
                     hasAssistantScope = hasAssistantScope,
                     hasDownloadsScope = hasDownloadsScope,
+                    hasLauncherScope = hasLauncherScope,
                     runningTargets = runningTargets,
                     onRequestScopes = { packages ->
                         XposedServiceHolder.requestScopes(packages) { _, msg ->
@@ -188,6 +230,15 @@ private fun PadThemeUnlockScreen() {
                         onCheckedChange = { checked ->
                             enabled = checked
                             prefs?.edit()?.putBoolean(ModuleConfig.KEY_ENABLED, checked)?.apply()
+                            if (bigIconEnabled) {
+                                publishBigIcon(
+                                    masterOn = checked,
+                                    biOn = bigIconEnabled,
+                                    align = bigIconAlignIcon,
+                                    title = bigIconTitleEnabled,
+                                    notifyOnSuccess = false,
+                                )
+                            }
                         },
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
@@ -200,6 +251,81 @@ private fun PadThemeUnlockScreen() {
                             prefs?.edit()?.putBoolean(ModuleConfig.KEY_VERBOSE_LOG, checked)?.apply()
                         },
                     )
+                }
+            }
+
+            // 2.5. Launcher Big Icon Card
+            item {
+                SmallTitle(text = "平板桌面大图标（HyperOS 4）")
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    SwitchPreference(
+                        title = "启用平板桌面大图标",
+                        summary = "解锁系统桌面 2×1 / 1×2 / 2×2 大图标（需勾选「系统桌面」作用域与 Root 权限）",
+                        checked = bigIconEnabled,
+                        enabled = enabled,
+                        onCheckedChange = { checked ->
+                            bigIconEnabled = checked
+                            prefs?.edit()?.putBoolean(ModuleConfig.KEY_BIG_ICON_ENABLED, checked)?.apply()
+                            publishBigIcon(enabled, checked, bigIconAlignIcon, bigIconTitleEnabled)
+                        },
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    SwitchPreference(
+                        title = "对齐桌面图标尺寸",
+                        summary = "开启：与周围 1×1 图标外缘对齐；关闭：居中占满（自动隐藏标题）",
+                        checked = bigIconAlignIcon,
+                        enabled = enabled && bigIconEnabled,
+                        onCheckedChange = { checked ->
+                            bigIconAlignIcon = checked
+                            prefs?.edit()?.putBoolean(ModuleConfig.KEY_BIG_ICON_ALIGN_ICON, checked)?.apply()
+                            publishBigIcon(enabled, bigIconEnabled, checked, bigIconTitleEnabled)
+                        },
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    SwitchPreference(
+                        title = "显示大图标标题",
+                        summary = "仅在开启「对齐桌面图标尺寸」时生效",
+                        checked = bigIconAlignIcon && bigIconTitleEnabled,
+                        enabled = enabled && bigIconEnabled && bigIconAlignIcon,
+                        onCheckedChange = { checked ->
+                            bigIconTitleEnabled = checked
+                            prefs?.edit()?.putBoolean(ModuleConfig.KEY_BIG_ICON_TITLE_ENABLED, checked)?.apply()
+                            publishBigIcon(enabled, bigIconEnabled, bigIconAlignIcon, checked)
+                        },
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                    ) {
+                        TextButton(
+                            text = "重启「系统桌面」应用大图标配置",
+                            colors = ButtonDefaults.textButtonColors(),
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                coroutineScope.launch {
+                                    val (pubOk, restarted) = withContext(Dispatchers.IO) {
+                                        val pub = BigIconConfigPublisher.publish(
+                                            enabled && bigIconEnabled,
+                                            bigIconAlignIcon,
+                                            bigIconTitleEnabled,
+                                        )
+                                        val rst = if (pub.ok) BigIconConfigPublisher.restartLauncher() else false
+                                        pub.ok to rst
+                                    }
+                                    showToast(
+                                        context,
+                                        when {
+                                            !pubOk -> "写入桌面配置失败，请确认已授予本应用 Root 权限"
+                                            restarted -> "已重启系统桌面"
+                                            else -> "重启系统桌面失败，请确认已授予 Root 权限"
+                                        },
+                                    )
+                                }
+                            },
+                        )
+                    }
                 }
             }
 
@@ -339,6 +465,12 @@ private fun PadThemeUnlockScreen() {
                         summary = "需要手动强行停止或查看权限时可快速进入",
                         onClick = { openAppInfo(context, ModuleConfig.DOWNLOADS_PACKAGE, "下载管理") },
                     )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    ArrowPreference(
+                        title = "打开「系统桌面」应用详情",
+                        summary = "需要手动强行停止或查看权限时可快速进入",
+                        onClick = { openAppInfo(context, ModuleConfig.LAUNCHER_PACKAGE, "系统桌面") },
+                    )
                 }
             }
 
@@ -351,8 +483,8 @@ private fun PadThemeUnlockScreen() {
                 ) {
                     Text(
                         text = "1. 使用前需先安装手机版「主题壁纸」；如需使用完整桌面小部件，可一并安装手机版「智能助理」。\n" +
-                            "2. 推荐在 LSPosed 中全部勾选「主题壁纸」「智能助理」「下载管理」作用域，以避免小部件适配异常或资源下载失败。\n" +
-                            "3. 修改开关、切换机型或更新模块后会自动生效，无需手动重启应用（首次勾选作用域或已打开的缓存页面重新进入即可）。\n" +
+                            "2. 推荐在 LSPosed 中勾选「主题壁纸」「智能助理」「下载管理」作用域；如需在 HyperOS 4 平板桌面上启用大图标，请一并勾选「系统桌面」。\n" +
+                            "3. 主题壁纸、智能助理与下载管理的配置和模块更新会自动生效，无需手动重启；修改平板桌面大图标选项会写入桌面配置（需 Root 权限），重启「系统桌面」后生效。\n" +
                             "4. 本模块仅适配平板与手机的形态差异，不含任何付费或 DRM 校验绕过。\n" +
                             "5. 当前版本：v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                         fontSize = 13.sp,
@@ -379,6 +511,7 @@ private fun StatusCard(
     hasTargetScope: Boolean,
     hasAssistantScope: Boolean,
     hasDownloadsScope: Boolean,
+    hasLauncherScope: Boolean,
     runningTargets: List<HookedTarget>,
     onRequestScopes: (List<String>) -> Unit,
     onHotReload: (List<HookedTarget>) -> Unit,
@@ -412,6 +545,12 @@ private fun StatusCard(
             packageName = ModuleConfig.DOWNLOADS_PACKAGE,
             label = "下载管理",
             granted = hasDownloadsScope,
+            required = false,
+        ),
+        ScopeItem(
+            packageName = ModuleConfig.LAUNCHER_PACKAGE,
+            label = "系统桌面",
+            granted = hasLauncherScope,
             required = false,
         ),
     )
@@ -485,6 +624,8 @@ private fun StatusCard(
                     target.processName == "android.process.media" ||
                         target.processName == ModuleConfig.DOWNLOADS_PACKAGE ||
                         target.processName.startsWith("${ModuleConfig.DOWNLOADS_PACKAGE}:") -> "下载管理"
+                    target.processName == ModuleConfig.LAUNCHER_PACKAGE ||
+                        target.processName.startsWith("${ModuleConfig.LAUNCHER_PACKAGE}:") -> "系统桌面"
                     else -> target.processName
                 }
             }.distinct().joinToString("、")

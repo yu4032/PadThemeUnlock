@@ -22,6 +22,7 @@ object ModuleConfig {
     const val TARGET_PACKAGE = "com.android.thememanager"
     const val ASSISTANT_PACKAGE = "com.miui.personalassistant"
     const val DOWNLOADS_PACKAGE = "com.android.providers.downloads"
+    const val LAUNCHER_PACKAGE = "com.miui.home"
 
     const val KEY_ENABLED = "enabled"
     const val KEY_PRESET_ID = "preset_id"
@@ -29,6 +30,9 @@ object ModuleConfig {
     const val KEY_CUSTOM_MODEL = "custom_model"
     const val KEY_CUSTOM_MARKET_NAME = "custom_market_name"
     const val KEY_VERBOSE_LOG = "verbose_log"
+    const val KEY_BIG_ICON_ENABLED = "big_icon_enabled"
+    const val KEY_BIG_ICON_ALIGN_ICON = "big_icon_align_icon"
+    const val KEY_BIG_ICON_TITLE_ENABLED = "big_icon_title_enabled"
 
     /** Host packages whose `supportPaidWidget` meta-data gates the widget tab in Theme Store. */
     val WIDGET_HOST_PACKAGES: Set<String> = setOf(ASSISTANT_PACKAGE)

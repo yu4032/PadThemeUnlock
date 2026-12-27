@@ -44,6 +44,8 @@ internal object OrientationPolicy {
         "com.android.thememanager.activity.WallpaperExternalListActivity",
         "com.android.thememanager.activity.WallpaperExternalPreviewActivity",
         "com.android.thememanager.settings.superwallpaper.activity.HomeWallpaperPreviewActivity",
+        "com.android.thememanager.activity.LargeIconAllActivity",
+        "com.android.thememanager.mine.remote.view.activity.MineRemotePackageLargeIconActivity",
     )
 
     /**

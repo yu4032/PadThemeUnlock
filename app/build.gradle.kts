@@ -15,8 +15,11 @@ android {
         applicationId = "com.hellovoid.padthemeunlock"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.1.1"
+        versionCode = 4
+        versionName = "1.2.0"
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
     }
 
     val keystorePath = System.getenv("KEYSTORE_PATH")
@@ -65,6 +68,76 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+}
+
+val bigIconCppDir = layout.projectDirectory.dir("src/main/cpp")
+val bigIconNativeOutDir = layout.buildDirectory.dir("generated/bigiconJniLibs")
+
+val buildBigIconNativeLib = tasks.register<Exec>("buildBigIconNativeLib") {
+    val outFile = bigIconNativeOutDir.get().file("arm64-v8a/libpadthemeunlock_bigicon.so").asFile
+    val exportsMap = bigIconCppDir.file("exports.map").asFile
+    val srcEntry = bigIconCppDir.file("native_entry.c").asFile
+    val srcGate = bigIconCppDir.file("process_gate.c").asFile
+
+    inputs.dir(bigIconCppDir)
+    outputs.file(outFile)
+
+    doFirst {
+        val hostTag = if (System.getProperty("os.name").lowercase().contains("mac")) {
+            "darwin-x86_64"
+        } else {
+            "linux-x86_64"
+        }
+        val sdkDir = androidComponents.sdkComponents.sdkDirectory.get().asFile
+        val ndkDir = listOfNotNull(
+            System.getenv("ANDROID_NDK_HOME"),
+            System.getenv("ANDROID_NDK_ROOT"),
+        ).map { file(it) }.firstOrNull { it.isDirectory }
+            ?: sdkDir.resolve("ndk")
+                .listFiles()
+                ?.filter { it.isDirectory }
+                ?.maxByOrNull { it.name }
+            ?: throw GradleException("Android NDK not found. Set ANDROID_NDK_HOME or install NDK under $sdkDir/ndk.")
+
+        val clang = ndkDir.resolve("toolchains/llvm/prebuilt/$hostTag/bin/clang")
+        if (!clang.isFile) {
+            throw GradleException("NDK clang not found at: $clang")
+        }
+
+        outFile.parentFile.mkdirs()
+        commandLine(
+            clang.absolutePath,
+            "--target=aarch64-linux-android29",
+            "-std=gnu11",
+            "-O2",
+            "-fPIC",
+            "-D_GNU_SOURCE",
+            "-fvisibility=hidden",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-unused-function",
+            "-shared",
+            "-Wl,-z,now",
+            "-Wl,--no-undefined",
+            "-Wl,-z,max-page-size=16384",
+            "-Wl,--version-script=${exportsMap.absolutePath}",
+            "-I${bigIconCppDir.asFile.absolutePath}",
+            srcEntry.absolutePath,
+            srcGate.absolutePath,
+            "-llog",
+            "-ldl",
+            "-lm",
+            "-o",
+            outFile.absolutePath,
+        )
+    }
+}
+
+android.sourceSets["main"].jniLibs.directories.add(bigIconNativeOutDir.get().asFile.absolutePath)
+
+tasks.named("preBuild") {
+    dependsOn(buildBigIconNativeLib)
 }
 
 dependencies {

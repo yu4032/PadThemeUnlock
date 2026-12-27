@@ -58,6 +58,18 @@ class OrientationPolicyTest {
                 "com.android.thememanager.settings.ThemeAndWallpaperSettingActivity",
             ),
         )
+        assertEquals(
+            OrientationPolicy.STUB_OPAQUE_ACTIVITY,
+            OrientationPolicy.resolveProxyStub(
+                "com.android.thememanager.activity.LargeIconAllActivity",
+            ),
+        )
+        assertEquals(
+            OrientationPolicy.STUB_OPAQUE_ACTIVITY,
+            OrientationPolicy.resolveProxyStub(
+                "com.android.thememanager.mine.remote.view.activity.MineRemotePackageLargeIconActivity",
+            ),
+        )
         assertNull(OrientationPolicy.resolveProxyStub("com.example.OtherActivity"))
         assertNull(OrientationPolicy.resolveProxyStub(null))
 

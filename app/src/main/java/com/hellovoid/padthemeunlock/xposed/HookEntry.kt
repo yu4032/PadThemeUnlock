@@ -300,10 +300,13 @@ class HookEntry : XposedModule() {
         // 5. Expose widget (paid widgets) tab by satisfying the host-package capability check.
         hookWidgetSupport(registry)
 
-        // 6. Unlock portrait-locked phone Theme Store activities on tablets.
+        // 6. Unlock large icon tab/pages inside Theme Store while preserving real launcher replies.
+        hookLargeIconSupport(registry) { currentSettings }
+
+        // 7. Unlock portrait-locked phone Theme Store activities on tablets.
         hookPortraitOrientationUnlock(registry) { currentSettings }
 
-        // 7. Log one-shot verification once Application.onCreate completes (cold load only).
+        // 8. Log one-shot verification once Application.onCreate completes (cold load only).
         if (installVerification) {
             hookApplicationVerification(classLoader, registry)
         }
@@ -311,6 +314,9 @@ class HookEntry : XposedModule() {
 
     private fun installTargetReadyHooks(classLoader: ClassLoader, registry: HookRegistry) {
         hookMiuixDeviceHelper(classLoader, registry)
+        runCatching { hookLargeIconPickerLayout(classLoader, registry) { currentSettings } }.onFailure {
+            log(Log.WARN, TAG, "large icon picker layout hook unavailable: ${it.message}")
+        }
         hookWallpaperThumbnailUrls(classLoader, registry)
         hookGlideOkHttpFallback(classLoader, registry)
     }
