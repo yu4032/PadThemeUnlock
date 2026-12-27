@@ -346,8 +346,15 @@ static void write_width_and_meta(uint8_t *text, size_t w_base, size_t get_item_s
     put32(text, get_item_sz + 0x2f8u, 0x8b1c8000u);
     put32(text, get_item_sz + 0x2fcu, 0xfc417001u); /* icon_sz = 0x17 */
 
-    put32(text, get_grid + 0x0cu, 0xf9403f40u);
+    put32(text, get_grid + 0x00u, 0xa9bf79fdu); /* stp x29, x30, [x15, #-0x10]! */
+    put32(text, get_grid + 0x04u, 0xaa0f03fdu); /* mov x29, x15 */
+    put32(text, get_grid + 0x08u, 0xd10021efu); /* sub x15, x15, #0x8 */
+    put32(text, get_grid + 0x0cu, 0xf9403f40u); /* ldr x0, [x26, #0x78] */
     put32(text, get_grid + 0x10u, 0xf957f400u); /* thr off = 0x2fe8 */
+    put32(text, get_grid + 0x14u, 0x6b16001fu); /* cmp w0, w22 */
+    put32(text, get_grid + 0x18u, 0x540001a1u); /* b.ne +0x34 */
+    put32(text, get_grid + 0x1cu, 0xf9403f40u); /* ldr x0, [x26, #0x78] */
+    put32(text, get_grid + 0x20u, 0xf9528000u); /* distractor off = 0x2500 */
     put32(text, get_grid + 0x4cu, 0xb842f001u); /* rx_grid = 0x2f */
     put32(text, get_grid + 0x50u, 0x8b1c8021u);
     put32(text, get_grid + 0x54u, enc_bl(get_grid + 0x54u, rx_val));
@@ -508,6 +515,74 @@ static void test_deferred_hook_pinning(void)
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void test_grid_meta_rejects_inline_hook_and_clean_disk_scan(void)
+{
+    static const uint32_t kTrampoline[4] = {
+        0x58000050u, /* ldr x16, #8 */
+        0xd61f0200u, /* br x16 */
+        0xdeadbeefu,
+        0x00000072u,
+    };
+    uint8_t text[0x2000];
+    memset(text, 0, sizeof text);
+    const uintptr_t text_va = 0x926940;
+    const size_t get_grid = 0x900;
+    write_width_and_meta(text, 0x100, 0x400, get_grid, 0xb00);
+
+    /* Case 1: Inline-hooked prologue must fail closed instead of mis-reading 0x2500. */
+    struct ld_bi_grid_meta m;
+    memset(&m, 0, sizeof m);
+    memcpy(text + get_grid, kTrampoline, sizeof kTrampoline);
+    assert(ld_big_icon_find_width_site(text, sizeof text, text_va, 0x15b, &m) == 0);
+
+    /* Case 2: Clean prologue present but primary thr load missing before branch -> fail closed. */
+    memset(text, 0, sizeof text);
+    write_width_and_meta(text, 0x100, 0x400, get_grid, 0xb00);
+    put32(text, get_grid + 0x0cu, 0xd503201fu); /* nop */
+    assert(ld_big_icon_find_width_site(text, sizeof text, text_va, 0x15b, &m) == 0);
+
+    /* Case 3: Clean on-disk mapping beats live MAP_PRIVATE COW inline hook
+     * even when disk_off is unaligned within a page (p_offset != p_vaddr). */
+    memset(text, 0, sizeof text);
+    write_width_and_meta(text, 0x100, 0x400, get_grid, 0xb00);
+
+    long raw_page = sysconf(_SC_PAGESIZE);
+    assert(raw_page > 0);
+    const size_t page = (size_t)raw_page;
+    const size_t disk_off = page + 0x100u;
+    const size_t file_sz = disk_off + sizeof text + page;
+
+    char file[] = "/tmp/ptu-clean-scan-XXXXXX";
+    int fd = mkstemp(file);
+    assert(fd >= 0 && unlink(file) == 0);
+    assert(ftruncate(fd, (off_t)file_sz) == 0);
+    size_t written = 0;
+    while (written < sizeof text) {
+        ssize_t n = pwrite(fd, text + written, sizeof text - written, (off_t)(disk_off + written));
+        assert(n > 0);
+        written += (size_t)n;
+    }
+
+    /* Simulate live process memory with a 16-byte inline hook at get_grid. */
+    size_t live_map_len = (disk_off - page) + sizeof text;
+    uint8_t *live_map = mmap(NULL, live_map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, (off_t)page);
+    assert(live_map != MAP_FAILED);
+    uint8_t *live_text = live_map + (disk_off - page);
+    memcpy(live_text + get_grid, kTrampoline, sizeof kTrampoline);
+    assert(ld_big_icon_find_width_site(live_text, sizeof text, text_va, 0x15b, &m) == 0);
+
+    /* Mapping clean bytes from disk resolves exact site and true 0x2fe8 offset. */
+    struct ld_bi_clean_seg clean = {0};
+    assert(ld_bi_map_clean_fd(fd, file_sz, disk_off, sizeof text, page, &clean));
+    memset(&m, 0, sizeof m);
+    assert(ld_big_icon_find_width_site(clean.bytes, clean.size, text_va, 0x15b, &m) == text_va + 0x168);
+    assert(m.grid_ctrl_thr_off == 0x2fe8);
+
+    ld_bi_unmap_clean_seg(&clean);
+    assert(munmap(live_map, live_map_len) == 0);
+    close(fd);
+}
+
 int main(void)
 {
     test_hook_page_pin();
@@ -520,6 +595,7 @@ int main(void)
     test_show_title_resolver();
     test_pad_text_builder_resolver();
     test_width_height_resolvers();
+    test_grid_meta_rejects_inline_hook_and_clean_disk_scan();
     printf("PASS big_icon_unlock_test\n");
     return 0;
 }
