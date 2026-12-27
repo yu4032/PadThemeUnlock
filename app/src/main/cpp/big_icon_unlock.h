@@ -18,6 +18,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 
 #define LD_BIG_ICON_CONF_PRIMARY "/data/user/0/com.miui.home/files/padthemeunlock-bigicon.conf"
 #define LD_BIG_ICON_CONF_EARLY "/data/user_de/0/com.miui.home/files/padthemeunlock-bigicon.conf"
@@ -51,6 +53,45 @@ static inline int64_t ld_bi_bl_target(size_t pc_off, uint32_t ins)
     int64_t imm26 = (int64_t)(ins & 0x03ffffffu);
     if (imm26 & (INT64_C(1) << 25)) imm26 -= (INT64_C(1) << 26);
     return (int64_t)pc_off + imm26 * 4;
+}
+
+struct ld_bi_clean_seg {
+    void *map_base;
+    size_t map_len;
+    const uint8_t *bytes;
+    size_t size;
+};
+
+static inline void ld_bi_unmap_clean_seg(struct ld_bi_clean_seg *seg)
+{
+    if (!seg) return;
+    if (seg->map_base && seg->map_base != MAP_FAILED && seg->map_len > 0) {
+        (void)munmap(seg->map_base, seg->map_len);
+    }
+    memset(seg, 0, sizeof *seg);
+}
+
+static inline bool ld_bi_map_clean_fd(int fd, size_t file_sz, size_t disk_off, size_t seg_sz,
+                                      size_t page, struct ld_bi_clean_seg *out)
+{
+    if (!out) return false;
+    memset(out, 0, sizeof *out);
+    if (fd < 0 || seg_sz == 0 || page == 0 || (page & (page - 1u)) != 0) return false;
+    if (disk_off > file_sz || seg_sz > file_sz - disk_off) return false;
+
+    size_t map_off = disk_off & ~(page - 1u);
+    size_t delta = disk_off - map_off;
+    if (seg_sz > SIZE_MAX - delta) return false;
+    size_t map_len = delta + seg_sz;
+
+    void *base = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, (off_t)map_off);
+    if (base == MAP_FAILED) return false;
+
+    out->map_base = base;
+    out->map_len = map_len;
+    out->bytes = (const uint8_t *)base + delta;
+    out->size = seg_sz;
+    return true;
 }
 
 /* Parse standalone config buffer. Fails closed (zeros *out) on invalid/duplicate input. */
@@ -497,14 +538,38 @@ static inline bool ld_bi_extract_grid_meta(const uint8_t *text, size_t text_sz,
     }
     if (!m.icons_off || !m.icon_sz_off) return false;
 
+    /* Require unmodified Dart AOT frame prologue so an inline hook at
+     * GridController.currentConfig entry cannot mislead offset extraction. */
+    if (ld_bi_rd32(text + (size_t)get_grid_off + 0x00u) != 0xa9bf79fdu ||
+        ld_bi_rd32(text + (size_t)get_grid_off + 0x04u) != 0xaa0f03fdu) {
+        return false;
+    }
+
+    /* Extract grid_ctrl_thr_off strictly from the entry basic block before any branch/call. */
+    for (size_t k = 0x08u; k + 8u <= 0x24u; k += 4u) {
+        size_t pos = (size_t)get_grid_off + k;
+        uint32_t w0 = ld_bi_rd32(text + pos);
+        uint32_t op6 = w0 >> 26;
+        if (op6 == 0x05u || op6 == 0x25u ||                     /* b / bl */
+            (w0 & 0xff000010u) == 0x54000000u ||                /* b.cond */
+            (w0 & 0x7e000000u) == 0x34000000u ||                /* cbz / cbnz */
+            (w0 & 0x7e000000u) == 0x36000000u ||                /* tbz / tbnz */
+            (w0 & 0xfe000000u) == 0xd6000000u) {                /* br / blr / ret */
+            break;
+        }
+        uint32_t w1 = ld_bi_rd32(text + pos + 4u);
+        if (w0 == 0xf9403f40u && (w1 & 0xffc003ffu) == 0xf9400000u) {
+            m.grid_ctrl_thr_off = ((w1 >> 10) & 0xfffu) * 8u;
+            break;
+        }
+    }
+    if (!m.grid_ctrl_thr_off) return false;
+
     int64_t rx_val_fn_off = -1;
     for (size_t k = 0x0cu; k + 12u <= 0x60u; k += 4u) {
         size_t pos = (size_t)get_grid_off + k;
         uint32_t w0 = ld_bi_rd32(text + pos);
         uint32_t w1 = ld_bi_rd32(text + pos + 4u);
-        if (!m.grid_ctrl_thr_off && w0 == 0xf9403f40u && (w1 & 0xffc003ffu) == 0xf9400000u) {
-            m.grid_ctrl_thr_off = ((w1 >> 10) & 0xfffu) * 8u;
-        }
         uint32_t w2 = ld_bi_rd32(text + pos + 8u);
         if (!m.rx_grid_off && (w0 & 0xffe00fffu) == 0xb8400001u &&
             w1 == 0x8b1c8021u && (w2 >> 26) == 0x25u) {
@@ -512,8 +577,7 @@ static inline bool ld_bi_extract_grid_meta(const uint8_t *text, size_t text_sz,
             rx_val_fn_off = ld_bi_bl_target(pos + 8u, w2);
         }
     }
-    if (!m.grid_ctrl_thr_off || !m.rx_grid_off ||
-        rx_val_fn_off < 0 || (size_t)rx_val_fn_off + 0x50u > text_sz) {
+    if (!m.rx_grid_off || rx_val_fn_off < 0 || (size_t)rx_val_fn_off + 0x50u > text_sz) {
         return false;
     }
 
@@ -1010,9 +1074,50 @@ static int ld_big_icon_refresh_enabled(void)
     return c.enabled;
 }
 
+static int ld_bi_open_clean_apk_fd(const ld_lib_info *lib, size_t *out_file_sz)
+{
+    if (!lib || !lib->elf_base || !lib->apk_path[0] || !out_file_sz) return -1;
+    *out_file_sz = 0;
+
+    int fd = open(lib->apk_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return -1;
+    }
+    size_t fsz = (size_t)st.st_size;
+    if (lib->entry_off > fsz || fsz - lib->entry_off < 64u) {
+        close(fd);
+        return -1;
+    }
+
+    uint8_t disk_ehdr[64];
+    size_t got = 0;
+    while (got < sizeof disk_ehdr) {
+        ssize_t n = pread(fd, disk_ehdr + got, sizeof disk_ehdr - got,
+                          (off_t)(lib->entry_off + got));
+        if (n <= 0) {
+            close(fd);
+            return -1;
+        }
+        got += (size_t)n;
+    }
+    if (memcmp(disk_ehdr, (const void *)lib->elf_base, sizeof disk_ehdr) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    *out_file_sz = fsz;
+    return fd;
+}
+
 static bool ld_bi_lib_find_exec_and_ro(const ld_lib_info *lib,
                                        uintptr_t *out_text_va, size_t *out_text_sz,
-                                       uintptr_t *out_ro_va, size_t *out_ro_sz)
+                                       size_t *out_text_off,
+                                       uintptr_t *out_ro_va, size_t *out_ro_sz,
+                                       size_t *out_ro_off)
 {
     if (!lib || !lib->elf_base || !lib->phdr || !lib->phnum || lib->phentsize < sizeof(Elf64_Phdr)) {
         return false;
@@ -1023,14 +1128,18 @@ static bool ld_bi_lib_find_exec_and_ro(const ld_lib_info *lib,
         Elf64_Phdr seg;
         memcpy(&seg, ph + (size_t)i * lib->phentsize, sizeof seg);
         if (seg.p_type != PT_LOAD || seg.p_filesz == 0) continue;
+        if ((uint64_t)seg.p_offset > SIZE_MAX - lib->entry_off) return false;
+        size_t disk_off = lib->entry_off + (size_t)seg.p_offset;
         uintptr_t va = lib->elf_base + (uintptr_t)seg.p_vaddr;
         if ((seg.p_flags & PF_X) && !have_text) {
             if (out_text_va) *out_text_va = va;
             if (out_text_sz) *out_text_sz = (size_t)seg.p_filesz;
+            if (out_text_off) *out_text_off = disk_off;
             have_text = true;
         } else if ((seg.p_flags & PF_R) && !(seg.p_flags & PF_W) && !(seg.p_flags & PF_X) && !have_ro) {
             if (out_ro_va) *out_ro_va = va;
             if (out_ro_sz) *out_ro_sz = (size_t)seg.p_filesz;
+            if (out_ro_off) *out_ro_off = disk_off;
             have_ro = true;
         }
     }
@@ -1047,19 +1156,43 @@ static void ld_big_icon_unlock_install(const struct native_api *api, const char 
         if (ld_resolve_lib(apk_substr, "lib/arm64-v8a/libapp_launcher.so", &rust)) {
             g_big_icon_rust_attempted = 1;
             uintptr_t text_va = 0, ro_va = 0;
-            size_t text_sz = 0, ro_sz = 0;
-            if (ld_bi_lib_find_exec_and_ro(&rust, &text_va, &text_sz, &ro_va, &ro_sz)) {
+            size_t text_sz = 0, text_off = 0, ro_sz = 0, ro_off = 0;
+            if (ld_bi_lib_find_exec_and_ro(&rust, &text_va, &text_sz, &text_off,
+                                           &ro_va, &ro_sz, &ro_off)) {
+                struct ld_bi_clean_seg clean_text = {0};
+                struct ld_bi_clean_seg clean_ro = {0};
+                size_t file_sz = 0;
+                int fd = ld_bi_open_clean_apk_fd(&rust, &file_sz);
+                bool use_clean = false;
+                if (fd >= 0) {
+                    if (ld_bi_map_clean_fd(fd, file_sz, text_off, text_sz, rust.page, &clean_text) &&
+                        ld_bi_map_clean_fd(fd, file_sz, ro_off, ro_sz, rust.page, &clean_ro)) {
+                        use_clean = true;
+                    } else {
+                        ld_bi_unmap_clean_seg(&clean_text);
+                        ld_bi_unmap_clean_seg(&clean_ro);
+                    }
+                    close(fd);
+                }
+                const uint8_t *scan_text = use_clean ? clean_text.bytes : (const uint8_t *)text_va;
+                const uint8_t *scan_ro = use_clean ? clean_ro.bytes : (const uint8_t *)ro_va;
+                const char *src = use_clean ? "apk" : "live";
+                if (!use_clean) {
+                    ld_blog("bigicon unlock: Rust clean apk map unavailable, falling back to live memory");
+                }
                 uintptr_t target = ld_big_icon_find_rust_support_fn(
-                    (const uint8_t *)text_va, text_sz, text_va,
-                    (const uint8_t *)ro_va, ro_sz, ro_va);
+                    scan_text, text_sz, text_va,
+                    scan_ro, ro_sz, ro_va);
+                ld_bi_unmap_clean_seg(&clean_text);
+                ld_bi_unmap_clean_seg(&clean_ro);
                 if (target && executable_range(target, 16)) {
                     int rc = install_resident_hook(api, target, (void *)repl_big_icon_rust_support,
                                                 (void **)&g_orig_big_icon_rust_support);
 
-                    ld_blog("bigicon unlock: Rust is_support_big_icon_inner off=0x%lx rc=%d",
-                            (unsigned long)(target - rust.elf_base), rc);
+                    ld_blog("bigicon unlock: Rust is_support_big_icon_inner off=0x%lx rc=%d src=%s",
+                            (unsigned long)(target - rust.elf_base), rc, src);
                 } else {
-                    ld_blog("bigicon unlock: Rust is_support_big_icon_inner not resolved");
+                    ld_blog("bigicon unlock: Rust is_support_big_icon_inner not resolved src=%s", src);
                 }
             }
         }
@@ -1071,27 +1204,43 @@ static void ld_big_icon_unlock_install(const struct native_api *api, const char 
         if (ld_resolve_lib(apk_substr, "lib/arm64-v8a/libapp.so", &dart)) {
             g_big_icon_dart_attempted = 1;
             uintptr_t text_va = 0;
-            size_t text_sz = 0;
-            if (ld_bi_lib_find_exec_and_ro(&dart, &text_va, &text_sz, NULL, NULL)) {
+            size_t text_sz = 0, text_off = 0;
+            if (ld_bi_lib_find_exec_and_ro(&dart, &text_va, &text_sz, &text_off,
+                                           NULL, NULL, NULL)) {
+                struct ld_bi_clean_seg clean_text = {0};
+                size_t file_sz = 0;
+                int fd = ld_bi_open_clean_apk_fd(&dart, &file_sz);
+                bool use_clean = false;
+                if (fd >= 0) {
+                    use_clean = ld_bi_map_clean_fd(fd, file_sz, text_off, text_sz, dart.page, &clean_text);
+                    close(fd);
+                }
+                const uint8_t *scan_text = use_clean ? clean_text.bytes : (const uint8_t *)text_va;
+                const char *src = use_clean ? "apk" : "live";
+                if (!use_clean) {
+                    ld_blog("bigicon unlock: Dart clean apk map unavailable, falling back to live memory");
+                }
+
                 uintptr_t target = ld_big_icon_find_dart_support_fn(
-                    (const uint8_t *)text_va, text_sz, text_va);
+                    scan_text, text_sz, text_va);
                 uint32_t pad_sel = 0, info_off = 0;
                 uintptr_t pad_target = ld_big_icon_find_pad_icon_builder_fn(
-                    (const uint8_t *)text_va, text_sz, text_va, &pad_sel, &info_off);
+                    scan_text, text_sz, text_va, &pad_sel, &info_off);
                 uint32_t notitle_sel = 0;
                 uintptr_t notitle_target = ld_big_icon_find_notitle_icon_builder_fn(
-                    (const uint8_t *)text_va, text_sz, text_va, &notitle_sel);
+                    scan_text, text_sz, text_va, &notitle_sel);
                 uintptr_t show_title_target = ld_big_icon_find_show_title_fn(
-                    (const uint8_t *)text_va, text_sz, text_va);
+                    scan_text, text_sz, text_va);
                 uint32_t shrink_pp_off = 0;
                 uintptr_t text_builder_target = ld_big_icon_find_pad_text_builder_fn(
-                    (const uint8_t *)text_va, text_sz, text_va, &shrink_pp_off);
+                    scan_text, text_sz, text_va, &shrink_pp_off);
                 struct ld_bi_grid_meta meta;
                 memset(&meta, 0, sizeof meta);
                 uintptr_t width_site = ld_big_icon_find_width_site(
-                    (const uint8_t *)text_va, text_sz, text_va, info_off, &meta);
+                    scan_text, text_sz, text_va, info_off, &meta);
                 uintptr_t height_site = ld_big_icon_find_height_site(
-                    (const uint8_t *)text_va, text_sz, text_va, info_off);
+                    scan_text, text_sz, text_va, info_off);
+                ld_bi_unmap_clean_seg(&clean_text);
                 /* Resolve all candidates before mutating Dart text. Keep the
                  * paired width/height eligibility check independent of quota. */
                 enum { BI_SUPPORT, BI_PAD, BI_NOTITLE, BI_TITLE, BI_TEXT, BI_WIDTH, BI_HEIGHT };
@@ -1113,10 +1262,10 @@ static void ld_big_icon_unlock_install(const struct native_api *api, const char 
                     int rc = install_resident_hook(api, target, (void *)repl_big_icon_dart_support,
                                                 (void **)&g_orig_big_icon_dart_support);
 
-                    ld_blog("bigicon unlock: Dart BigIconUtils.isSupportBigIcon off=0x%lx rc=%d",
-                            (unsigned long)(target - dart.elf_base), rc);
+                    ld_blog("bigicon unlock: Dart BigIconUtils.isSupportBigIcon off=0x%lx rc=%d src=%s",
+                            (unsigned long)(target - dart.elf_base), rc, src);
                 } else {
-                    ld_blog("bigicon unlock: Dart BigIconUtils.isSupportBigIcon not resolved");
+                    ld_blog("bigicon unlock: Dart BigIconUtils.isSupportBigIcon not resolved src=%s", src);
                 }
 
                 if (sites[BI_PAD]) {
@@ -1172,15 +1321,15 @@ static void ld_big_icon_unlock_install(const struct native_api *api, const char 
                                                 (void **)&g_orig_bi_height_site);
 
                     ld_blog("bigicon unlock: align sites w_off=0x%lx(rc=%d) h_off=0x%lx(rc=%d) "
-                            "thr=0x%x rx=0x%x val=0x%x cw=0x%x ch=0x%x icons=0x%x isz=0x%x align=%d title=%d",
+                            "thr=0x%x rx=0x%x val=0x%x cw=0x%x ch=0x%x icons=0x%x isz=0x%x align=%d title=%d src=%s",
                             (unsigned long)(width_site - dart.elf_base), rc_w,
                             (unsigned long)(height_site - dart.elf_base), rc_h,
                             meta.grid_ctrl_thr_off, meta.rx_grid_off, meta.rx_val_off,
                             meta.cell_w_off, meta.cell_h_off, meta.icons_off, meta.icon_sz_off,
-                            (int)g_big_icon_align_icon, (int)g_big_icon_title_enabled);
+                            (int)g_big_icon_align_icon, (int)g_big_icon_title_enabled, src);
                 } else {
-                    ld_blog("bigicon unlock: align sites not resolved (w=0x%lx h=0x%lx)",
-                            (unsigned long)width_site, (unsigned long)height_site);
+                    ld_blog("bigicon unlock: align sites not resolved (w=0x%lx h=0x%lx) src=%s",
+                            (unsigned long)width_site, (unsigned long)height_site, src);
                 }
             }
         }
