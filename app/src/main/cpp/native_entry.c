@@ -21,7 +21,9 @@
 #define LOG_TAG "PadThemeUnlock-BigIcon"
 #define BLOG_MAX_BYTES (128 * 1024)
 
-static void pin_installed_hook(uintptr_t site);
+#include "hook_page_pin.h"
+
+static int pin_hook_sites(const uintptr_t *sites, size_t count);
 
 #include "big_icon_unlock.h"
 
@@ -94,19 +96,29 @@ void ld_blog(const char *fmt, ...)
     pthread_mutex_unlock(&log_lock);
 }
 
-static void pin_installed_hook(uintptr_t site)
+/* The hook installer is serialized. Refuse to install a group if even one
+ * verified site cannot be locked. Do not munlock on failure: a page may also
+ * contain another module's hook. The small set is released at process exit. */
+static int pin_hook_sites(const uintptr_t *sites, size_t count)
 {
-    long raw = sysconf(_SC_PAGESIZE);
-    if (raw <= 0 || !site || site > UINTPTR_MAX - 16u) return;
-    uintptr_t page = (uintptr_t)raw;
-    if (page & (page - 1u)) return;
-    uintptr_t start = site & ~(page - 1u);
-    uintptr_t last = (site + 16u - 1u) | (page - 1u);
-    if (last == UINTPTR_MAX) return;
-    if (mlock((void *)start, (size_t)(last + 1u - start)) != 0 && errno != ENOMEM) {
-        ld_blog("hook page mlock failed site=0x%lx errno=%d",
-                (unsigned long)site, errno);
+    const uintptr_t failed = ptu_pin_hook_sites(sites, count);
+    if (failed) {
+        const int error = errno;
+        struct rlimit lim;
+        if (getrlimit(RLIMIT_MEMLOCK, &lim) == 0) {
+            ld_blog("bigicon hook pin failed site=0x%lx errno=%d memlock_soft=%llu hard=%llu; restart after raising limit",
+                    (unsigned long)failed, error,
+                    (unsigned long long)lim.rlim_cur, (unsigned long long)lim.rlim_max);
+        } else {
+            ld_blog("bigicon hook pin failed site=0x%lx errno=%d; restart after raising limit",
+                    (unsigned long)failed, error);
+        }
+        return 0;
     }
+    size_t locked = 0;
+    for (size_t i = 0; i < count; ++i) if (sites[i]) ++locked;
+    ld_blog("bigicon hook pages locked sites=%zu", locked);
+    return 1;
 }
 
 static void install_big_icon_hooks(const struct native_api *api)

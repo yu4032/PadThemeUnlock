@@ -31,6 +31,11 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
 
+      - name: Run native BigIcon regression tests
+        run: |
+          cc -std=gnu11 -Wall -Wextra -Werror -Iapp/src/main/cpp app/src/test/cpp/big_icon_unlock_test.c -lm -o /tmp/big_icon_unlock_test
+          /tmp/big_icon_unlock_test
+
       - name: Decode release keystore (if configured)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}

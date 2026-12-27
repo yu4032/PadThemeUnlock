@@ -648,6 +648,24 @@ static uint32_t g_bi_shrink_pp_off __attribute__((used));
 static struct ld_bi_grid_meta g_bi_grid_meta __attribute__((used));
 static int g_big_icon_rust_attempted;
 static int g_big_icon_dart_attempted;
+static int g_big_icon_pin_failed;
+
+static void ld_bi_disable_after_pin_failure(void)
+{
+    g_big_icon_pin_failed = 1;
+    __atomic_store_n(&g_big_icon_unlock_enabled, 0u, __ATOMIC_RELEASE);
+}
+
+/* Check again after the hook backend has changed the executable mapping. */
+static int ld_bi_hook_locked(const struct native_api *api, uintptr_t site,
+                             void *replacement, void **original)
+{
+    const int rc = api->hook((void *)site, replacement, original);
+    if (rc == 0 && !pin_hook_sites(&site, 1u)) {
+        ld_bi_disable_after_pin_failure();
+    }
+    return rc;
+}
 
 static bool repl_big_icon_rust_support(void)
 {
@@ -1041,7 +1059,7 @@ static bool ld_bi_lib_find_exec_and_ro(const ld_lib_info *lib,
 static void ld_big_icon_unlock_install(const struct native_api *api, const char *apk_substr)
 {
     if (!api || !api->hook || !apk_substr) return;
-    if (!ld_big_icon_refresh_enabled()) return;
+    if (g_big_icon_pin_failed || !ld_big_icon_refresh_enabled()) return;
 
     if (!g_big_icon_rust_attempted) {
         ld_lib_info rust;
@@ -1054,9 +1072,14 @@ static void ld_big_icon_unlock_install(const struct native_api *api, const char 
                     (const uint8_t *)text_va, text_sz, text_va,
                     (const uint8_t *)ro_va, ro_sz, ro_va);
                 if (target && executable_range(target, 16)) {
-                    int rc = api->hook((void *)target, (void *)repl_big_icon_rust_support,
-                                       (void **)&g_orig_big_icon_rust_support);
-                    if (rc == 0 && g_orig_big_icon_rust_support) pin_installed_hook(target);
+                    if (!pin_hook_sites(&target, 1u)) {
+                        ld_bi_disable_after_pin_failure();
+                        return;
+                    }
+                    int rc = ld_bi_hook_locked(api, target, (void *)repl_big_icon_rust_support,
+                                                (void **)&g_orig_big_icon_rust_support);
+                    if (g_big_icon_pin_failed) return;
+
                     ld_blog("bigicon unlock: Rust is_support_big_icon_inner off=0x%lx rc=%d",
                             (unsigned long)(target - rust.elf_base), rc);
                 } else {
@@ -1076,39 +1099,74 @@ static void ld_big_icon_unlock_install(const struct native_api *api, const char 
             if (ld_bi_lib_find_exec_and_ro(&dart, &text_va, &text_sz, NULL, NULL)) {
                 uintptr_t target = ld_big_icon_find_dart_support_fn(
                     (const uint8_t *)text_va, text_sz, text_va);
-                if (target && executable_range(target, 16)) {
-                    int rc = api->hook((void *)target, (void *)repl_big_icon_dart_support,
-                                       (void **)&g_orig_big_icon_dart_support);
-                    if (rc == 0 && g_orig_big_icon_dart_support) pin_installed_hook(target);
+                uint32_t pad_sel = 0, info_off = 0;
+                uintptr_t pad_target = ld_big_icon_find_pad_icon_builder_fn(
+                    (const uint8_t *)text_va, text_sz, text_va, &pad_sel, &info_off);
+                uint32_t notitle_sel = 0;
+                uintptr_t notitle_target = ld_big_icon_find_notitle_icon_builder_fn(
+                    (const uint8_t *)text_va, text_sz, text_va, &notitle_sel);
+                uintptr_t show_title_target = ld_big_icon_find_show_title_fn(
+                    (const uint8_t *)text_va, text_sz, text_va);
+                uint32_t shrink_pp_off = 0;
+                uintptr_t text_builder_target = ld_big_icon_find_pad_text_builder_fn(
+                    (const uint8_t *)text_va, text_sz, text_va, &shrink_pp_off);
+                struct ld_bi_grid_meta meta;
+                memset(&meta, 0, sizeof meta);
+                uintptr_t width_site = ld_big_icon_find_width_site(
+                    (const uint8_t *)text_va, text_sz, text_va, info_off, &meta);
+                uintptr_t height_site = ld_big_icon_find_height_site(
+                    (const uint8_t *)text_va, text_sz, text_va, info_off);
+                /* Resolve every candidate before mutating Dart text, then reserve
+                 * all pages as one group (including the paired width/height hooks).
+                 * If the cold-boot quota is too small, retain stock behavior. */
+                enum { BI_SUPPORT, BI_PAD, BI_NOTITLE, BI_TITLE, BI_TEXT, BI_WIDTH, BI_HEIGHT };
+                const uintptr_t sites[] = {
+                    target && executable_range(target, 16) ? target : 0,
+                    pad_target && pad_sel && info_off && executable_range(pad_target, 16) ? pad_target : 0,
+                    notitle_target && pad_sel && notitle_sel == pad_sel && info_off &&
+                        executable_range(notitle_target, 16) ? notitle_target : 0,
+                    show_title_target && info_off && executable_range(show_title_target, 16) ? show_title_target : 0,
+                    text_builder_target && shrink_pp_off && info_off &&
+                        executable_range(text_builder_target, 16) ? text_builder_target : 0,
+                    width_site && height_site && info_off &&
+                        executable_range(width_site, 16) && executable_range(height_site, 16) ? width_site : 0,
+                    width_site && height_site && info_off &&
+                        executable_range(width_site, 16) && executable_range(height_site, 16) ? height_site : 0,
+                };
+                if (!pin_hook_sites(sites, sizeof sites / sizeof sites[0])) {
+                    ld_bi_disable_after_pin_failure();
+                    return;
+                }
+
+                if (sites[BI_SUPPORT]) {
+                    int rc = ld_bi_hook_locked(api, target, (void *)repl_big_icon_dart_support,
+                                                (void **)&g_orig_big_icon_dart_support);
+                    if (g_big_icon_pin_failed) return;
+
                     ld_blog("bigicon unlock: Dart BigIconUtils.isSupportBigIcon off=0x%lx rc=%d",
                             (unsigned long)(target - dart.elf_base), rc);
                 } else {
                     ld_blog("bigicon unlock: Dart BigIconUtils.isSupportBigIcon not resolved");
                 }
 
-                uint32_t pad_sel = 0, info_off = 0;
-                uintptr_t pad_target = ld_big_icon_find_pad_icon_builder_fn(
-                    (const uint8_t *)text_va, text_sz, text_va, &pad_sel, &info_off);
-                if (pad_target && pad_sel && info_off && executable_range(pad_target, 16)) {
+                if (sites[BI_PAD]) {
                     __atomic_store_n(&g_bi_icon_build_sel, pad_sel, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_bi_info_off, info_off, __ATOMIC_RELEASE);
-                    int rc = api->hook((void *)pad_target, (void *)repl_big_icon_pad_builder,
-                                       (void **)&g_orig_big_icon_pad_builder);
-                    if (rc == 0 && g_orig_big_icon_pad_builder) pin_installed_hook(pad_target);
+                    int rc = ld_bi_hook_locked(api, pad_target, (void *)repl_big_icon_pad_builder,
+                                                (void **)&g_orig_big_icon_pad_builder);
+                    if (g_big_icon_pin_failed) return;
+
                     ld_blog("bigicon unlock: Dart Pad icon builder off=0x%lx sel=0x%x info_off=0x%x rc=%d",
                             (unsigned long)(pad_target - dart.elf_base), pad_sel, info_off, rc);
                 } else {
                     ld_blog("bigicon unlock: Dart Pad icon builder not resolved");
                 }
 
-                uint32_t notitle_sel = 0;
-                uintptr_t notitle_target = ld_big_icon_find_notitle_icon_builder_fn(
-                    (const uint8_t *)text_va, text_sz, text_va, &notitle_sel);
-                if (notitle_target && pad_sel && notitle_sel == pad_sel && info_off &&
-                    executable_range(notitle_target, 16)) {
-                    int rc = api->hook((void *)notitle_target, (void *)repl_big_icon_notitle_builder,
-                                       (void **)&g_orig_big_icon_notitle_builder);
-                    if (rc == 0 && g_orig_big_icon_notitle_builder) pin_installed_hook(notitle_target);
+                if (sites[BI_NOTITLE]) {
+                    int rc = ld_bi_hook_locked(api, notitle_target, (void *)repl_big_icon_notitle_builder,
+                                                (void **)&g_orig_big_icon_notitle_builder);
+                    if (g_big_icon_pin_failed) return;
+
                     ld_blog("bigicon unlock: Dart No-title icon builder off=0x%lx sel=0x%x rc=%d",
                             (unsigned long)(notitle_target - dart.elf_base), notitle_sel, rc);
                 } else {
@@ -1116,48 +1174,39 @@ static void ld_big_icon_unlock_install(const struct native_api *api, const char 
                             notitle_sel, pad_sel);
                 }
 
-                uintptr_t show_title_target = ld_big_icon_find_show_title_fn(
-                    (const uint8_t *)text_va, text_sz, text_va);
-                if (show_title_target && info_off && executable_range(show_title_target, 16)) {
-                    int rc = api->hook((void *)show_title_target, (void *)repl_big_icon_show_title,
-                                       (void **)&g_orig_big_icon_show_title);
-                    if (rc == 0 && g_orig_big_icon_show_title) pin_installed_hook(show_title_target);
+                if (sites[BI_TITLE]) {
+                    int rc = ld_bi_hook_locked(api, show_title_target, (void *)repl_big_icon_show_title,
+                                                (void **)&g_orig_big_icon_show_title);
+                    if (g_big_icon_pin_failed) return;
+
                     ld_blog("bigicon unlock: Dart showTitle off=0x%lx rc=%d",
                             (unsigned long)(show_title_target - dart.elf_base), rc);
                 } else {
                     ld_blog("bigicon unlock: Dart showTitle not resolved");
                 }
 
-                uint32_t shrink_pp_off = 0;
-                uintptr_t text_builder_target = ld_big_icon_find_pad_text_builder_fn(
-                    (const uint8_t *)text_va, text_sz, text_va, &shrink_pp_off);
-                if (text_builder_target && shrink_pp_off && info_off &&
-                    executable_range(text_builder_target, 16)) {
+                if (sites[BI_TEXT]) {
                     __atomic_store_n(&g_bi_shrink_pp_off, shrink_pp_off, __ATOMIC_RELEASE);
-                    int rc = api->hook((void *)text_builder_target, (void *)repl_big_icon_pad_text_builder,
-                                       (void **)&g_orig_big_icon_pad_text_builder);
-                    if (rc == 0 && g_orig_big_icon_pad_text_builder) pin_installed_hook(text_builder_target);
+                    int rc = ld_bi_hook_locked(api, text_builder_target, (void *)repl_big_icon_pad_text_builder,
+                                                (void **)&g_orig_big_icon_pad_text_builder);
+                    if (g_big_icon_pin_failed) return;
+
                     ld_blog("bigicon unlock: Dart Pad text builder off=0x%lx shrink_pp=0x%x rc=%d",
                             (unsigned long)(text_builder_target - dart.elf_base), shrink_pp_off, rc);
                 } else {
                     ld_blog("bigicon unlock: Dart Pad text builder not resolved");
                 }
 
-                struct ld_bi_grid_meta meta;
-                memset(&meta, 0, sizeof meta);
-                uintptr_t width_site = ld_big_icon_find_width_site(
-                    (const uint8_t *)text_va, text_sz, text_va, info_off, &meta);
-                uintptr_t height_site = ld_big_icon_find_height_site(
-                    (const uint8_t *)text_va, text_sz, text_va, info_off);
-                if (width_site && height_site && info_off &&
-                    executable_range(width_site, 16) && executable_range(height_site, 16)) {
+                if (sites[BI_WIDTH] && sites[BI_HEIGHT]) {
                     g_bi_grid_meta = meta;
-                    int rc_w = api->hook((void *)width_site, (void *)repl_big_icon_width_site,
-                                         (void **)&g_orig_bi_width_site);
-                    if (rc_w == 0 && g_orig_bi_width_site) pin_installed_hook(width_site);
-                    int rc_h = api->hook((void *)height_site, (void *)repl_big_icon_height_site,
-                                         (void **)&g_orig_bi_height_site);
-                    if (rc_h == 0 && g_orig_bi_height_site) pin_installed_hook(height_site);
+                    int rc_w = ld_bi_hook_locked(api, width_site, (void *)repl_big_icon_width_site,
+                                                (void **)&g_orig_bi_width_site);
+                    if (g_big_icon_pin_failed) return;
+
+                    int rc_h = ld_bi_hook_locked(api, height_site, (void *)repl_big_icon_height_site,
+                                                (void **)&g_orig_bi_height_site);
+                    if (g_big_icon_pin_failed) return;
+
                     ld_blog("bigicon unlock: align sites w_off=0x%lx(rc=%d) h_off=0x%lx(rc=%d) "
                             "thr=0x%x rx=0x%x val=0x%x cw=0x%x ch=0x%x icons=0x%x isz=0x%x align=%d title=%d",
                             (unsigned long)(width_site - dart.elf_base), rc_w,

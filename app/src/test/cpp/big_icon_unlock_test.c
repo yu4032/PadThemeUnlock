@@ -2,6 +2,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include "hook_page_pin.h"
 
 #define LD_BIG_ICON_UNLOCK_HOST_TEST 1
 #include "big_icon_unlock.h"
@@ -400,8 +403,69 @@ static void test_width_height_resolvers(void)
     assert(ld_big_icon_find_height_site(text, sizeof text, text_va, 0x15b) == 0);
 }
 
+/* File-backed MAP_PRIVATE executable pages reproduce the actual failure;
+ * a cross-page patch must survive discard on both pages, while a neighboring
+ * unmodified/ unlocked page remains reclaimable. */
+static void test_hook_page_pin(void)
+{
+    long page = sysconf(_SC_PAGESIZE);
+    assert(page > 0);
+    size_t bytes = (size_t)page * 3u;
+    char file[] = "/tmp/ptu-hook-pin-XXXXXX";
+    int fd = mkstemp(file);
+    assert(fd >= 0);
+    assert(unlink(file) == 0);
+    assert(ftruncate(fd, (off_t)bytes) == 0);
+    uint8_t *mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    assert(mem != MAP_FAILED);
+    close(fd);
+    uint8_t *site = mem + page - 8;
+    uint8_t patch[PTU_HOOK_PATCH_BYTES];
+    memset(patch, 0x7b, sizeof patch);
+
+    memcpy(site, patch, sizeof patch);
+    assert(mprotect(mem, bytes, PROT_READ | PROT_EXEC) == 0);
+    assert(madvise(mem, 2u * (size_t)page, MADV_DONTNEED) == 0);
+    assert(memcmp(site, patch, sizeof patch) != 0);
+
+    const uintptr_t sites[] = { (uintptr_t)site, (uintptr_t)site, 0u };
+    assert(ptu_pin_hook_sites(sites, 3u) == 0);
+    assert(mprotect(mem, bytes, PROT_READ | PROT_WRITE) == 0);
+    memcpy(site, patch, sizeof patch);
+    mem[2 * page] = 0x42;
+    assert(mprotect(mem, bytes, PROT_READ | PROT_EXEC) == 0);
+    assert(ptu_pin_hook_site((uintptr_t)site));
+    for (int i = 0; i < 2; ++i) {
+        assert(madvise(mem + i * page, (size_t)page, MADV_DONTNEED) == -1);
+    }
+    assert(memcmp(site, patch, sizeof patch) == 0);
+    assert(madvise(mem + 2 * page, (size_t)page, MADV_DONTNEED) == 0);
+    assert(mem[2 * page] == 0);
+    assert(munmap(mem, bytes) == 0);
+
+    /* Isolate an irreversible hard-limit reduction to the child. */
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        const struct rlimit zero = {0, 0};
+        assert(setrlimit(RLIMIT_MEMLOCK, &zero) == 0);
+        uint8_t *p = mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        assert(p != MAP_FAILED);
+        uintptr_t candidate = (uintptr_t)p;
+        assert(ptu_pin_hook_sites(&candidate, 1u) == candidate);
+        assert(errno == ENOMEM || errno == EPERM || errno == EAGAIN);
+        assert(p[0] == 0);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void)
 {
+    test_hook_page_pin();
     test_conf_parser();
     test_rust_resolver();
     test_dart_resolver();

@@ -10,6 +10,48 @@ object BigIconConfigPublisher {
     private const val TAG = "PadThemeUnlock-BigIcon"
     const val CONF_FILE_NAME = "padthemeunlock-bigicon.conf"
 
+    private const val MEMLOCK_TARGET_BYTES = 4 * 1024 * 1024
+
+    // Never lower an existing limit: LiquidDock can share this process.
+    // A verified hyos_spawner passes the raised limit to future launchers.
+    private val raiseMemlockScript = """
+        raise_memlock() {
+            PID="${'$'}1"
+            LIM="${'$'}(awk '${'$'}1=="Max" && ${'$'}2=="locked" && ${'$'}3=="memory" {print ${'$'}4, ${'$'}5}' "/proc/${'$'}PID/limits" 2>/dev/null || true)"
+            set -- ${'$'}LIM
+            [ "${'$'}#" -eq 2 ] || { echo "MEMLOCK_UNAVAILABLE pid=${'$'}PID"; return 0; }
+            SOFT="${'$'}1"
+            HARD="${'$'}2"
+            case "${'$'}HARD" in
+                unlimited) ;;
+                ""|*[!0-9]*) echo "MEMLOCK_UNAVAILABLE pid=${'$'}PID"; return 0 ;;
+                *) if [ "${'$'}HARD" -lt $MEMLOCK_TARGET_BYTES ]; then
+                       toybox ulimit -P "${'$'}PID" -Hl $MEMLOCK_TARGET_BYTES 2>/dev/null || true
+                   fi ;;
+            esac
+            case "${'$'}SOFT" in
+                unlimited) ;;
+                ""|*[!0-9]*) echo "MEMLOCK_UNAVAILABLE pid=${'$'}PID"; return 0 ;;
+                *) if [ "${'$'}SOFT" -lt $MEMLOCK_TARGET_BYTES ]; then
+                       toybox ulimit -P "${'$'}PID" -Sl $MEMLOCK_TARGET_BYTES 2>/dev/null || true
+                   fi ;;
+            esac
+            awk -v pid="${'$'}PID" '${'$'}1=="Max" && ${'$'}2=="locked" && ${'$'}3=="memory" {print "MEMLOCK pid=" pid " soft=" ${'$'}4 " hard=" ${'$'}5}' "/proc/${'$'}PID/limits" 2>/dev/null || true
+        }
+        for PP in ${'$'}(pidof hyos_spawner || true); do
+            case "${'$'}PP" in ""|*[!0-9]*) continue ;; esac
+            if [ "${'$'}(readlink "/proc/${'$'}PP/exe" 2>/dev/null || true)" = "/system_ext/bin/hyos_spawner" ]; then
+                raise_memlock "${'$'}PP"
+            fi
+        done
+        case "${'$'}P" in
+            ""|*[!0-9]*) ;;
+            *) if [ "${'$'}(tr '\000' '\n' < "/proc/${'$'}P/cmdline" 2>/dev/null | head -n 1)" = "${ModuleConfig.LAUNCHER_PACKAGE}" ]; then
+                   raise_memlock "${'$'}P"
+               fi ;;
+        esac
+    """.trimIndent()
+
     data class PublishResult(val ok: Boolean, val detail: String = "")
 
     fun formatConf(enabled: Boolean, alignIcon: Boolean, titleEnabled: Boolean): String {
@@ -42,6 +84,7 @@ object BigIconConfigPublisher {
         val command = """
             set -eu
             P="${'$'}(pidof -s ${ModuleConfig.LAUNCHER_PACKAGE} || true)"
+            ${if (enabled) raiseMemlockScript else ""}
             case "${'$'}P" in
                 ""|*[!0-9]*)
                     sh -eu -c '$innerScript'
@@ -61,6 +104,8 @@ object BigIconConfigPublisher {
             val ok = exit == 0 && output.lineSequence().any { it.trim() == "RESULT_OK" }
             if (!ok) {
                 Log.w(TAG, "BigIcon conf publish failed: exit=$exit $output")
+            } else if (enabled) {
+                Log.i(TAG, output.lineSequence().filter { it.startsWith("MEMLOCK") }.joinToString("; "))
             }
             PublishResult(ok = ok, detail = output)
         }.getOrElse { error ->
