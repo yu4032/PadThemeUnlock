@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -49,13 +50,41 @@ static inline int ptu_pin_hook_site(uintptr_t site)
     }
     return mlock((void *)start, (size_t)(last + 1u - start)) == 0;
 }
-/* Return the first failed site without modifying any code bytes. */
-static inline uintptr_t ptu_pin_hook_sites(const uintptr_t *sites, size_t count)
+enum ptu_pin_state {
+    PTU_PIN_PENDING = 0,
+    PTU_PIN_LOCKED = 1,
+    PTU_PIN_CHANGED = 2,
+};
+
+struct ptu_patch_record {
+    uintptr_t site;
+    uint8_t bytes[PTU_HOOK_PATCH_BYTES];
+    enum ptu_pin_state state;
+};
+
+/* Caller owns the install lock; the launcher AOT/Rust libraries live for the
+ * process lifetime. Only read the original recorded patch, never rewrite it. */
+static inline enum ptu_pin_state ptu_retry_patch(struct ptu_patch_record *record)
 {
-    ptu_raise_memlock_soft();
-    for (size_t i = 0; i < count; ++i) {
-        if (sites[i] && !ptu_pin_hook_site(sites[i])) return sites[i];
+    if (record->state != PTU_PIN_PENDING) return record->state;
+    if (memcmp((const void *)record->site, record->bytes, sizeof record->bytes) != 0) {
+        return record->state = PTU_PIN_CHANGED;
     }
-    return 0;
+    if (!ptu_pin_hook_site(record->site)) return PTU_PIN_PENDING;
+    /* A concurrent discard before mlock completed must not be reported as
+     * a successfully pinned hook. Do not munlock pages shared with LiquidDock. */
+    if (memcmp((const void *)record->site, record->bytes, sizeof record->bytes) != 0) {
+        return record->state = PTU_PIN_CHANGED;
+    }
+    return record->state = PTU_PIN_LOCKED;
+}
+
+static inline enum ptu_pin_state ptu_record_patch(struct ptu_patch_record *record,
+                                                 uintptr_t site)
+{
+    record->site = site;
+    memcpy(record->bytes, (const void *)site, sizeof record->bytes);
+    record->state = PTU_PIN_PENDING;
+    return ptu_retry_patch(record);
 }
 #endif

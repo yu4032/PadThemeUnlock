@@ -428,8 +428,9 @@ static void test_hook_page_pin(void)
     assert(madvise(mem, 2u * (size_t)page, MADV_DONTNEED) == 0);
     assert(memcmp(site, patch, sizeof patch) != 0);
 
-    const uintptr_t sites[] = { (uintptr_t)site, (uintptr_t)site, 0u };
-    assert(ptu_pin_hook_sites(sites, 3u) == 0);
+    ptu_raise_memlock_soft();
+    assert(ptu_pin_hook_site((uintptr_t)site));
+    assert(ptu_pin_hook_site((uintptr_t)site));
     assert(mprotect(mem, bytes, PROT_READ | PROT_WRITE) == 0);
     memcpy(site, patch, sizeof patch);
     mem[2 * page] = 0x42;
@@ -453,9 +454,53 @@ static void test_hook_page_pin(void)
                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         assert(p != MAP_FAILED);
         uintptr_t candidate = (uintptr_t)p;
-        assert(ptu_pin_hook_sites(&candidate, 1u) == candidate);
+        assert(!ptu_pin_hook_site(candidate));
         assert(errno == ENOMEM || errno == EPERM || errno == EAGAIN);
         assert(p[0] == 0);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/* A cold launcher may start with an exhausted memlock allowance. It must
+ * still install the hook, remember the patched bytes, and lock once budget
+ * becomes available. Never pin reverted file bytes as though they were hooks. */
+static void test_deferred_hook_pinning(void)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        const long page = sysconf(_SC_PAGESIZE);
+        struct rlimit limits;
+        assert(getrlimit(RLIMIT_MEMLOCK, &limits) == 0);
+        assert(limits.rlim_max >= (rlim_t)(2 * page));
+        struct rlimit small = {0, limits.rlim_max};
+        assert(setrlimit(RLIMIT_MEMLOCK, &small) == 0);
+        char file[] = "/tmp/ptu-defer-XXXXXX";
+        int fd = mkstemp(file);
+        assert(fd >= 0 && unlink(file) == 0);
+        assert(ftruncate(fd, 2 * page) == 0);
+        uint8_t *mem = mmap(NULL, 2 * (size_t)page, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+        assert(mem != MAP_FAILED);
+        close(fd);
+        memset(mem, 0x7b, PTU_HOOK_PATCH_BYTES);
+        memset(mem + page, 0x6c, PTU_HOOK_PATCH_BYTES);
+        assert(mprotect(mem, 2 * (size_t)page, PROT_READ | PROT_EXEC) == 0);
+        struct ptu_patch_record a = {0}, b = {0};
+        assert(ptu_record_patch(&a, (uintptr_t)mem) == PTU_PIN_PENDING);
+        assert(ptu_record_patch(&b, (uintptr_t)(mem + page)) == PTU_PIN_PENDING);
+        assert(mem[0] == 0x7b); /* quota failure did not undo installation */
+        assert(madvise(mem + page, (size_t)page, MADV_DONTNEED) == 0);
+        assert(mem[page] == 0);
+        ptu_raise_memlock_soft();
+        assert(ptu_retry_patch(&a) == PTU_PIN_LOCKED);
+        assert(madvise(mem, (size_t)page, MADV_DONTNEED) == -1);
+        assert(mem[0] == 0x7b);
+        assert(ptu_retry_patch(&b) == PTU_PIN_CHANGED);
+        assert(mem[page] == 0); /* no blind replay of machine instructions */
+        assert(munmap(mem, 2 * (size_t)page) == 0);
         _exit(0);
     }
     int status;
@@ -466,6 +511,7 @@ static void test_hook_page_pin(void)
 int main(void)
 {
     test_hook_page_pin();
+    test_deferred_hook_pinning();
     test_conf_parser();
     test_rust_resolver();
     test_dart_resolver();

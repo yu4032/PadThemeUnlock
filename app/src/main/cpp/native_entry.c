@@ -23,7 +23,8 @@
 
 #include "hook_page_pin.h"
 
-static int pin_hook_sites(const uintptr_t *sites, size_t count);
+static int install_resident_hook(const struct native_api *api, uintptr_t site,
+                                 void *replacement, void **original);
 
 #include "big_icon_unlock.h"
 
@@ -96,35 +97,119 @@ void ld_blog(const char *fmt, ...)
     pthread_mutex_unlock(&log_lock);
 }
 
-/* The hook installer is serialized. Refuse to install a group if even one
- * verified site cannot be locked. Do not munlock on failure: a page may also
- * contain another module's hook. The small set is released at process exit. */
-static int pin_hook_sites(const uintptr_t *sites, size_t count)
+/* LiquidDock and this module share RLIMIT_MEMLOCK. Cold boot can exhaust the
+ * allowance before BigIcon is loaded. Keep the normal hook install path and
+ * explicitly track any pages that still need locking instead of disabling all
+ * BigIcon hooks. A single background worker retries outside the render path. */
+#define PTU_PATCH_CAPACITY 8u
+static struct ptu_patch_record g_patch_records[PTU_PATCH_CAPACITY];
+static size_t g_patch_count;
+static int g_pin_worker_running;
+
+static void log_pin_result(const struct ptu_patch_record *record)
 {
-    const uintptr_t failed = ptu_pin_hook_sites(sites, count);
-    if (failed) {
+    if (record->state == PTU_PIN_LOCKED) {
+        ld_blog("bigicon hook page locked site=0x%lx", (unsigned long)record->site);
+    } else if (record->state == PTU_PIN_CHANGED) {
+        ld_blog("bigicon hook bytes changed before repin site=0x%lx; restart launcher",
+                (unsigned long)record->site);
+    } else {
         const int error = errno;
-        struct rlimit lim;
-        if (getrlimit(RLIMIT_MEMLOCK, &lim) == 0) {
-            ld_blog("bigicon hook pin failed site=0x%lx errno=%d memlock_soft=%llu hard=%llu; restart after raising limit",
-                    (unsigned long)failed, error,
-                    (unsigned long long)lim.rlim_cur, (unsigned long long)lim.rlim_max);
-        } else {
-            ld_blog("bigicon hook pin failed site=0x%lx errno=%d; restart after raising limit",
-                    (unsigned long)failed, error);
-        }
-        return 0;
+        struct rlimit lim = {0};
+        (void)getrlimit(RLIMIT_MEMLOCK, &lim);
+        ld_blog("bigicon hook installed with deferred pin site=0x%lx errno=%d soft=%llu hard=%llu",
+                (unsigned long)record->site, error,
+                (unsigned long long)lim.rlim_cur, (unsigned long long)lim.rlim_max);
     }
-    size_t locked = 0;
-    for (size_t i = 0; i < count; ++i) if (sites[i]) ++locked;
-    ld_blog("bigicon hook pages locked sites=%zu", locked);
-    return 1;
+}
+
+static void *pin_retry_worker(void *unused)
+{
+    (void)unused;
+    unsigned seconds = 1;
+    for (;;) {
+        sleep(seconds);
+        pthread_mutex_lock(&g_install_lock);
+        ptu_raise_memlock_soft();
+        int pending = 0;
+        for (size_t i = 0; i < g_patch_count; ++i) {
+            struct ptu_patch_record *record = &g_patch_records[i];
+            if (record->state != PTU_PIN_PENDING) continue;
+            /* These libraries are process-lifetime mappings. If a target is
+             * no longer mapped/executable, do not dereference its address. */
+            FILE *maps = fopen("/proc/self/maps", "r");
+            if (!maps) {
+                pending = 1;
+                continue;
+            }
+            const int mapped = ld_executable_maps(maps, record->site, PTU_HOOK_PATCH_BYTES);
+            fclose(maps);
+            if (!mapped) {
+                record->state = PTU_PIN_CHANGED;
+            } else {
+                (void)ptu_retry_patch(record);
+            }
+            if (record->state == PTU_PIN_PENDING) pending = 1;
+            else log_pin_result(record);
+        }
+        if (!pending) {
+            g_pin_worker_running = 0;
+            pthread_mutex_unlock(&g_install_lock);
+            return NULL;
+        }
+        pthread_mutex_unlock(&g_install_lock);
+        if (seconds < 10) seconds = seconds < 5 ? seconds * 2 : 10;
+    }
+}
+
+static void start_pin_retry_if_needed(void)
+{
+    if (g_pin_worker_running) return;
+    for (size_t i = 0; i < g_patch_count; ++i) {
+        if (g_patch_records[i].state != PTU_PIN_PENDING) continue;
+        pthread_t worker;
+        const int error = pthread_create(&worker, NULL, pin_retry_worker, NULL);
+        if (error != 0) {
+            ld_blog("bigicon pin retry worker create failed errno=%d", error);
+            return;
+        }
+        g_pin_worker_running = 1;
+        (void)pthread_detach(worker);
+        return;
+    }
+}
+
+static int install_resident_hook(const struct native_api *api, uintptr_t site,
+                                 void *replacement, void **original)
+{
+    ptu_raise_memlock_soft();
+    /* Try first, but quota failure must not suppress the feature. */
+    (void)ptu_pin_hook_site(site);
+    uint8_t original_bytes[PTU_HOOK_PATCH_BYTES];
+    memcpy(original_bytes, (const void *)site, sizeof original_bytes);
+    const int rc = api->hook((void *)site, replacement, original);
+    if (rc != 0 || !*original) return rc;
+    if (g_patch_count >= PTU_PATCH_CAPACITY) {
+        ld_blog("bigicon unexpected pin registry overflow");
+        return rc;
+    }
+    /* Recheck after the native backend has changed executable memory. */
+    struct ptu_patch_record *record = &g_patch_records[g_patch_count++];
+    if (memcmp((const void *)site, original_bytes, sizeof original_bytes) == 0) {
+        record->site = site;
+        record->state = PTU_PIN_CHANGED;
+    } else {
+        (void)ptu_record_patch(record, site);
+    }
+    log_pin_result(record);
+    return rc;
 }
 
 static void install_big_icon_hooks(const struct native_api *api)
 {
     pthread_mutex_lock(&g_install_lock);
     ld_big_icon_unlock_install(api, ld_launcher_apk_substr());
+    start_pin_retry_if_needed();
     pthread_mutex_unlock(&g_install_lock);
 }
 
