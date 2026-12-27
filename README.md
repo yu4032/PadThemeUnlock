@@ -12,7 +12,7 @@
 2. 打开 **LSPosed 管理器** → 模块 → 启用「平板主题商店解锁」，推荐勾选 `com.android.thememanager`、`com.miui.personalassistant`、`com.android.providers.downloads` 三个作用域，以避免小部件适配异常或资源下载失败；如需启用 HyperOS 4 平板桌面大图标，请额外勾选可选作用域 `com.miui.home`。
 3. 打开模块界面，确认显示「模块已激活」与「RemotePreferences 已就绪」。
 4. 主题壁纸、智能助理与下载管理支持 LSPosed API 102 实时配置同步与自动热重载，修改开关、切换伪装机型或更新模块后会自动生效，无需手动重启应用（首次从不支持热重载的旧版本升级或首次勾选作用域时，需重启对应应用一次；已打开的缓存页面重新进入即可）。
-5. HyperOS 4 平板桌面大图标（`com.miui.home`）通过 LSPosed `native_init` 注入 Native 模块实现（不走 Java 热重载），修改大图标开关需要 Root 权限写入配置，并在模块内点击「重启系统桌面」后生效；该功能已在 HyperOS 4 系统桌面 `RELEASE-8.01.03.1383` 上验证，仅支持 `arm64-v8a`。
+5. HyperOS 4 平板桌面大图标（`com.miui.home`）通过 LSPosed `native_init` 注入 Native 模块实现（不走 Java 热重载），修改大图标开关需要 Root 权限写入配置，并在模块内点击「重启系统桌面」后生效；该功能已在 HyperOS 4 系统桌面 `RELEASE-8.01.03.1383` 上验证。
 
 ## 核心 Hook 节点
 
@@ -31,7 +31,7 @@
 9. 智能助理横屏/紧凑窗口小部件编辑页预览区高度自适应（`EditMamlActivity`），避免遮挡下方编辑区域。
 10. 主题壁纸横屏方向解锁（`OrientationFix`：在 `com.android.thememanager` 进程内通过 `UNSPECIFIED` 方向代理宿主路由与 `setRequestedOrientation` / `onCreate` 兜底消除竖屏锁死与闪竖屏），以及 API 102 实时配置同步与自动热重载（`HookRegistry`、`onHotReloading` / `onHotReloaded`、`RemotePreferences` 监听）。
 11. 主题壁纸大图标入口解锁与横屏自定义页适配：`LargeIconSupportFix` 对 `com.miui.home.launcher.bigicon.iconsize` / `supportLargeIcon` 提供兜底返回值（桌面已明确支持时透传原值）；`LargeIconPickerLayoutFix` 在平板横屏下将自定义页居中收缩为屏幕宽度的 2/3，并同步尺寸选择项与下方主题推荐预览卡片宽度，避免内容裁切；同时将大图标相关 Activity 纳入方向代理。
-12. HyperOS 4 平板桌面大图标 Native 模块（`libpadthemeunlock_bigicon.so`，仅作用于 `com.miui.home`）：通过动态指令与符号特征扫描在 `libapp_launcher.so` 与 `libapp.so` 中定位 8 个 Hook 点（针对 1383 版本适配，函数变动时可能失效）；支持 `2×1` / `1×2` / `2×2` 大图标尺寸、对齐桌面图标尺寸或填满模式，以及标题显示开关。
+12. HyperOS 4 平板桌面大图标 Native 模块（`libpadthemeunlock_bigicon.so`，作用于 `com.miui.home`）：通过动态指令与符号特征扫描在 `libapp_launcher.so` 与 `libapp.so` 中定位 8 个 Hook 点（针对 1383 版本适配，函数变动时可能失效）；支持 `2×1` / `1×2` / `2×2` 大图标尺寸、对齐桌面图标尺寸或填满模式，以及标题显示开关。
 
 智能助理的混淆方法由 DexKit 扫描当前安装包的 DEX，按字符串、签名及调用关系匹配。只有匹配结果唯一时才安装对应 Hook。界面入口和控件按稳定的类名及资源名定位。
 
