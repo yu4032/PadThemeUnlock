@@ -624,6 +624,85 @@ static void test_dock_1x1_branch_resolver(void)
     assert(ld_big_icon_find_dock_1x1_branch_site(text, sizeof text, text_va) == 0);
 }
 
+static uint32_t enc_beq(size_t pc, size_t target)
+{
+    int32_t diff = (int32_t)((int64_t)target - (int64_t)pc) / 4;
+    return 0x54000000u | (((uint32_t)diff & 0x7ffffu) << 5);
+}
+
+static void write_sf_flight_site(uint8_t *text, size_t entry, size_t bl_off, size_t miss,
+                                 size_t bl_target, int use_movn_boundary, int indirect_info)
+{
+    if (use_movn_boundary) {
+        put32(text, entry - 8u, 0x928026f1u); /* mov x17, #-0x138 */
+        put32(text, entry - 4u, 0xf8716ba1u); /* ldr x1, [x29, x17] */
+    } else {
+        put32(text, entry - 4u, 0xf85f03a1u); /* ldur x1, [x29, #-0x10] */
+    }
+    put32(text, entry + 0x00u, 0x6b16003fu); /* cmp  w1, w22 */
+    put32(text, entry + 0x04u, enc_beq(entry + 0x04u, miss));
+    put32(text, entry + 0x08u, 0xb8463020u); /* ldur w0, [x1, #0x63] */
+    put32(text, entry + 0x0cu, 0x8b1c8000u); /* add  x0, x0, x28, lsl #32 */
+    put32(text, entry + 0x10u, 0x6b16001fu); /* cmp  w0, w22 */
+    put32(text, entry + 0x14u, enc_beq(entry + 0x14u, miss));
+
+    if (indirect_info) {
+        put32(text, bl_off - 0x14u, 0xf85e83a0u); /* ldur x0, [x29, #-0x18] */
+        put32(text, bl_off - 0x0cu, 0xb840f001u); /* ldur w1, [x0, #0xf] */
+        put32(text, bl_off - 0x08u, 0x8b1c8021u); /* add  x1, x1, x28, lsl #32 */
+    } else {
+        put32(text, bl_off - 0x14u, 0x928023f1u); /* mov x17, #-0x120 */
+        put32(text, bl_off - 0x10u, 0xf8716ba1u); /* ldr x1, [x29, x17] */
+    }
+    put32(text, bl_off, enc_bl(bl_off, bl_target));
+    put32(text, bl_off + 0x04u, 0x6b16001fu); /* cmp  w0, w22 */
+    put32(text, bl_off + 0x08u, 0x910082d0u); /* add  x16, x22, #0x20 */
+    put32(text, bl_off + 0x0cu, 0x9100c2d1u); /* add  x17, x22, #0x30 */
+    put32(text, bl_off + 0x10u, 0x9a911202u); /* csel x2, x16, x17, ne */
+}
+
+static void test_sf_flight_sites_resolver(void)
+{
+    uint8_t text[0x2000];
+    memset(text, 0, sizeof text);
+    const uintptr_t text_va = 0x926940;
+    struct ld_bi_sf_flight_site sites[2];
+
+    /* Empty -> fail closed */
+    assert(ld_big_icon_find_sf_flight_sites(NULL, 0, text_va, sites) == 0);
+    assert(ld_big_icon_find_sf_flight_sites(text, sizeof text, text_va, sites) == 0);
+
+    /* Only 1 site -> fail closed */
+    write_sf_flight_site(text, 0x300, 0x420, 0x470, 0x100, 0, 1);
+    assert(ld_big_icon_find_sf_flight_sites(text, sizeof text, text_va, sites) == 0);
+
+    /* 2nd site with mismatched BL target -> fail closed */
+    write_sf_flight_site(text, 0x900, 0xa20, 0xa80, 0x140, 1, 0);
+    assert(ld_big_icon_find_sf_flight_sites(text, sizeof text, text_va, sites) == 0);
+
+    /* 2nd site sharing same BL target -> exact 2 matches */
+    write_sf_flight_site(text, 0x900, 0xa20, 0xa80, 0x100, 1, 0);
+    assert(ld_big_icon_find_sf_flight_sites(text, sizeof text, text_va, sites) == 2);
+    assert(sites[0].entry_va == text_va + 0x300);
+    assert(sites[0].continue_va == text_va + 0x318);
+    assert(sites[0].miss_va == text_va + 0x470);
+    assert(sites[0].post_bl_va == text_va + 0x424);
+    assert(sites[0].boundary_fp_off == -0x10);
+    assert(sites[0].info_fp_off == -0x18);
+    assert(sites[0].info_indir_off == 0xf);
+    assert(sites[1].entry_va == text_va + 0x900);
+    assert(sites[1].continue_va == text_va + 0x918);
+    assert(sites[1].miss_va == text_va + 0xa80);
+    assert(sites[1].post_bl_va == text_va + 0xa24);
+    assert(sites[1].boundary_fp_off == -0x138);
+    assert(sites[1].info_fp_off == -0x120);
+    assert(sites[1].info_indir_off == 0);
+
+    /* 3rd site -> ambiguous -> fail closed */
+    write_sf_flight_site(text, 0x1200, 0x1320, 0x1380, 0x100, 1, 0);
+    assert(ld_big_icon_find_sf_flight_sites(text, sizeof text, text_va, sites) == 0);
+}
+
 int main(void)
 {
     test_hook_page_pin();
@@ -638,6 +717,7 @@ int main(void)
     test_width_height_resolvers();
     test_grid_meta_rejects_inline_hook_and_clean_disk_scan();
     test_dock_1x1_branch_resolver();
+    test_sf_flight_sites_resolver();
     printf("PASS big_icon_unlock_test\n");
     return 0;
 }
