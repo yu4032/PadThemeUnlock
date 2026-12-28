@@ -1,9 +1,18 @@
 package com.hellovoid.padthemeunlock.config
 
+import android.content.Intent
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class BigIconConfigPublisherTest {
+
+    @Test
+    fun bootReceiverHandlesLockedAndUnlockedBoot() {
+        assertEquals(true, BigIconMemlockBootReceiver.shouldHandleAction(Intent.ACTION_LOCKED_BOOT_COMPLETED))
+        assertEquals(true, BigIconMemlockBootReceiver.shouldHandleAction(Intent.ACTION_BOOT_COMPLETED))
+        assertEquals(false, BigIconMemlockBootReceiver.shouldHandleAction(null))
+        assertEquals(false, BigIconMemlockBootReceiver.shouldHandleAction(Intent.ACTION_USER_PRESENT))
+    }
 
     @Test
     fun memlockReadbackRequiresTheActualLauncher() {

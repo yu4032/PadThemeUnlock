@@ -687,6 +687,44 @@ static inline uintptr_t ld_big_icon_find_height_site(const uint8_t *text, size_t
     return found;
 }
 
+/* Dynamically locate the simple-mode branch (`tbnz w1, #4, #0x2c`) inside
+ * Dart BigShortcutIconWidget.buildDesktopIcon (0x1ae1470 in 1383).
+ * On Pad Dock (container == -101), taking the full desktop-style branch
+ * collapses a 1x1 BigIcon's Hero child to 0.0x0.0 (ghost slot).
+ * Fails closed (returns 0) unless there is exactly 1 verified match in text. */
+static inline uintptr_t ld_big_icon_find_dock_1x1_branch_site(const uint8_t *text, size_t text_sz,
+                                                              uintptr_t text_va)
+{
+    if (!text || text_sz < 0x44u) return 0;
+
+    uintptr_t found = 0;
+    for (size_t i = 0x08u; i + 0x2cu <= text_sz; i += 4u) {
+        uint32_t ins0 = ld_bi_rd32(text + i);
+        if ((ins0 & 0xfff8001fu) != 0x37200001u) continue; /* tbnz w1, #4, #imm */
+        int32_t imm14 = (int32_t)((ins0 >> 5) & 0x3fffu);
+        if (imm14 & 0x2000) imm14 -= 0x4000;
+        if (imm14 * 4 != 0x2c) continue;
+        /* Preceding load of this.field_0x1b (bool) */
+        if (ld_bi_rd32(text + i - 8u) != 0xb841b001u || /* ldur w1, [x0, #0x1b] */
+            ld_bi_rd32(text + i - 4u) != 0x8b1c8021u) { /* add  x1, x1, x28, lsl #32 */
+            continue;
+        }
+        /* Simple-mode fallthrough tail: mov x1, x0; ...; bl; ...; bl; epilogue; ret */
+        if (ld_bi_rd32(text + i + 0x04u) != 0xaa0003e1u) continue; /* mov x1, x0 */
+        if ((ld_bi_rd32(text + i + 0x10u) >> 26) != 0x25u) continue; /* bl */
+        if ((ld_bi_rd32(text + i + 0x1cu) >> 26) != 0x25u) continue; /* bl */
+        if (ld_bi_rd32(text + i + 0x20u) != 0xaa1d03efu || /* mov x15, x29 */
+            ld_bi_rd32(text + i + 0x24u) != 0xa8c179fdu || /* ldp x29, x30, [x15], #16 */
+            ld_bi_rd32(text + i + 0x28u) != 0xd65f03c0u) { /* ret */
+            continue;
+        }
+        uintptr_t site = text_va + i;
+        if (found && found != site) return 0; /* ambiguous: fail closed */
+        found = site;
+    }
+    return found;
+}
+
 #ifndef LD_BIG_ICON_UNLOCK_HOST_TEST
 #include "dart_heap.h"
 #include "dart_observer.h"
@@ -706,6 +744,7 @@ static void *g_orig_big_icon_show_title __attribute__((used));
 static void *g_orig_big_icon_pad_text_builder __attribute__((used));
 static void *g_orig_bi_width_site __attribute__((used));
 static void *g_orig_bi_height_site __attribute__((used));
+static void *g_orig_big_icon_dock_1x1_branch __attribute__((used));
 static uint32_t g_bi_icon_build_sel __attribute__((used));
 static uint32_t g_bi_info_off __attribute__((used));
 static uint32_t g_bi_shrink_pp_off __attribute__((used));
@@ -927,6 +966,56 @@ __attribute__((naked, used)) static void repl_big_icon_pad_text_builder(void)
         "1:\n"
         "adrp x16, g_orig_big_icon_pad_text_builder\n"
         "ldr  x16, [x16, :lo12:g_orig_big_icon_pad_text_builder]\n"
+        "br   x16\n"
+    );
+}
+
+/* Mid-function hook at BigShortcutIconWidget.buildDesktopIcon simple-mode branch
+ * (`tbnz w1, #4, #0x2c`). For 1x1 BigIcons pinned on the Dock (container == -101),
+ * override w1 in register to Dart `true` (x22 + 0x20) without mutating heap state so
+ * the icon returns `_buildLargeIconSized` directly instead of collapsing to 0x0. */
+__attribute__((naked, used)) static void repl_big_icon_dock_1x1_branch(void)
+{
+    __asm__ volatile(
+        "adrp x16, g_big_icon_unlock_enabled\n"
+        "ldrb w16, [x16, :lo12:g_big_icon_unlock_enabled]\n"
+        "cbz  w16, 1f\n"
+        "adrp x17, g_bi_info_off\n"
+        "ldr  w17, [x17, :lo12:g_bi_info_off]\n"
+        "cbz  w17, 1f\n"
+        "tbz  w0, #0, 1f\n"
+        "cmp  x0, x22\n"
+        "b.eq 1f\n"
+        "lsr  x16, x0, #20\n"
+        "cbz  x16, 1f\n"
+        "ldr  w16, [x27, #0x40]\n"
+        "ldur w9, [x0, #0x2b]\n"
+        "tbz  w9, #0, 1f\n"
+        "cmp  w9, w16\n"
+        "b.eq 1f\n"
+        "add  x9, x9, x28, lsl #32\n"
+        "cmp  x9, x22\n"
+        "b.eq 1f\n"
+        "ldr  w10, [x9, x17]\n"
+        "tbz  w10, #0, 1f\n"
+        "cmp  w10, w16\n"
+        "b.eq 1f\n"
+        "add  x10, x10, x28, lsl #32\n"
+        "cmp  x10, x22\n"
+        "b.eq 1f\n"
+        "ldur x11, [x10, #0x47]\n"
+        "cmn  x11, #101\n"
+        "b.ne 1f\n"
+        "ldur x11, [x10, #0x1f]\n"
+        "cmp  x11, #1\n"
+        "b.ne 1f\n"
+        "ldur x11, [x10, #0x27]\n"
+        "cmp  x11, #1\n"
+        "b.ne 1f\n"
+        "add  x1, x22, #0x20\n"
+        "1:\n"
+        "adrp x16, g_orig_big_icon_dock_1x1_branch\n"
+        "ldr  x16, [x16, :lo12:g_orig_big_icon_dock_1x1_branch]\n"
         "br   x16\n"
     );
 }
@@ -1240,10 +1329,12 @@ static void ld_big_icon_unlock_install(const struct native_api *api, const char 
                     scan_text, text_sz, text_va, info_off, &meta);
                 uintptr_t height_site = ld_big_icon_find_height_site(
                     scan_text, text_sz, text_va, info_off);
+                uintptr_t dock_1x1_site = ld_big_icon_find_dock_1x1_branch_site(
+                    scan_text, text_sz, text_va);
                 ld_bi_unmap_clean_seg(&clean_text);
                 /* Resolve all candidates before mutating Dart text. Keep the
                  * paired width/height eligibility check independent of quota. */
-                enum { BI_SUPPORT, BI_PAD, BI_NOTITLE, BI_TITLE, BI_TEXT, BI_WIDTH, BI_HEIGHT };
+                enum { BI_SUPPORT, BI_PAD, BI_NOTITLE, BI_TITLE, BI_TEXT, BI_WIDTH, BI_HEIGHT, BI_DOCK_1X1 };
                 const uintptr_t sites[] = {
                     target && executable_range(target, 16) ? target : 0,
                     pad_target && pad_sel && info_off && executable_range(pad_target, 16) ? pad_target : 0,
@@ -1256,6 +1347,7 @@ static void ld_big_icon_unlock_install(const struct native_api *api, const char 
                         executable_range(width_site, 16) && executable_range(height_site, 16) ? width_site : 0,
                     width_site && height_site && info_off &&
                         executable_range(width_site, 16) && executable_range(height_site, 16) ? height_site : 0,
+                    dock_1x1_site && info_off && executable_range(dock_1x1_site, 16) ? dock_1x1_site : 0,
                 };
 
                 if (sites[BI_SUPPORT]) {
@@ -1330,6 +1422,15 @@ static void ld_big_icon_unlock_install(const struct native_api *api, const char 
                 } else {
                     ld_blog("bigicon unlock: align sites not resolved (w=0x%lx h=0x%lx) src=%s",
                             (unsigned long)width_site, (unsigned long)height_site, src);
+                }
+
+                if (sites[BI_DOCK_1X1]) {
+                    int rc = install_resident_hook(api, dock_1x1_site, (void *)repl_big_icon_dock_1x1_branch,
+                                                (void **)&g_orig_big_icon_dock_1x1_branch);
+                    ld_blog("bigicon unlock: Dart Dock 1x1 branch off=0x%lx rc=%d src=%s",
+                            (unsigned long)(dock_1x1_site - dart.elf_base), rc, src);
+                } else {
+                    ld_blog("bigicon unlock: Dart Dock 1x1 branch not resolved src=%s", src);
                 }
             }
         }

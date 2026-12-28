@@ -144,6 +144,9 @@ private fun PadThemeUnlockScreen() {
     }
 
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    LaunchedEffect(Unit) {
+        BigIconMemlockBootReceiver.migrateLegacyIfNeeded(context)
+    }
     val hasTargetScope = ModuleConfig.TARGET_PACKAGE in scopeList
     val hasDownloadsScope = ModuleConfig.DOWNLOADS_PACKAGE in scopeList
     val hasAssistantScope = ModuleConfig.ASSISTANT_PACKAGE in scopeList
@@ -324,7 +327,7 @@ private fun PadThemeUnlockScreen() {
                                         when {
                                             !pubOk -> "写入桌面配置失败，请确认已授予本应用 Root 权限"
                                             restarted?.restarted != true -> "重启系统桌面失败，请确认已授予 Root 权限"
-                                            restarted?.memlockReady == false -> "已重启桌面，但锁页额度未确认"
+                                            !restarted.memlockReady -> "已重启桌面，但锁页额度未确认"
                                             else -> "已重启系统桌面"
                                         },
                                     )

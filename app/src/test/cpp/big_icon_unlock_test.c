@@ -583,6 +583,47 @@ static void test_grid_meta_rejects_inline_hook_and_clean_disk_scan(void)
     close(fd);
 }
 
+static void write_dock_1x1_branch_site(uint8_t *text, size_t site)
+{
+    put32(text, site - 0x08u, 0xb841b001u); /* ldur w1, [x0, #0x1b] */
+    put32(text, site - 0x04u, 0x8b1c8021u); /* add  x1, x1, x28, lsl #32 */
+    put32(text, site + 0x00u, 0x37200161u); /* tbnz w1, #4, #0x2c */
+    put32(text, site + 0x04u, 0xaa0003e1u); /* mov  x1, x0 */
+    put32(text, site + 0x08u, 0xf85e03a3u); /* ldur x3, [x29, #-32] */
+    put32(text, site + 0x0cu, 0xfc5c03a0u); /* ldur d0, [x29, #-64] */
+    put32(text, site + 0x10u, 0x94000202u); /* bl   ... */
+    put32(text, site + 0x14u, 0xf85f83a1u); /* ldur x1, [x29, #-8] */
+    put32(text, site + 0x18u, 0xaa0003e2u); /* mov  x2, x0 */
+    put32(text, site + 0x1cu, 0x940001dbu); /* bl   ... */
+    put32(text, site + 0x20u, 0xaa1d03efu); /* mov  x15, x29 */
+    put32(text, site + 0x24u, 0xa8c179fdu); /* ldp  x29, x30, [x15], #16 */
+    put32(text, site + 0x28u, 0xd65f03c0u); /* ret */
+}
+
+static void test_dock_1x1_branch_resolver(void)
+{
+    uint8_t text[0x1000];
+    memset(text, 0, sizeof text);
+    const uintptr_t text_va = 0x926940;
+
+    /* Empty / short buffer -> fail closed */
+    assert(ld_big_icon_find_dock_1x1_branch_site(NULL, 0, text_va) == 0);
+    assert(ld_big_icon_find_dock_1x1_branch_site(text, 0x20, text_va) == 0);
+
+    /* Exact match */
+    write_dock_1x1_branch_site(text, 0x300);
+    assert(ld_big_icon_find_dock_1x1_branch_site(text, sizeof text, text_va) == text_va + 0x300);
+
+    /* Wrong tbnz branch offset -> fail closed */
+    put32(text, 0x300, 0x37200141u); /* #0x28 instead of #0x2c */
+    assert(ld_big_icon_find_dock_1x1_branch_site(text, sizeof text, text_va) == 0);
+    put32(text, 0x300, 0x37200161u);
+
+    /* Duplicate match -> fail closed */
+    write_dock_1x1_branch_site(text, 0x700);
+    assert(ld_big_icon_find_dock_1x1_branch_site(text, sizeof text, text_va) == 0);
+}
+
 int main(void)
 {
     test_hook_page_pin();
@@ -596,6 +637,7 @@ int main(void)
     test_pad_text_builder_resolver();
     test_width_height_resolvers();
     test_grid_meta_rejects_inline_hook_and_clean_disk_scan();
+    test_dock_1x1_branch_resolver();
     printf("PASS big_icon_unlock_test\n");
     return 0;
 }
