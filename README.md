@@ -2,7 +2,7 @@
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-一个基于 **libxposed API 102** 与 **miuix Compose** 的 LSPosed 模块，可在小米平板上启用主题壁纸（`com.android.thememanager`）的完整分类与功能入口（含大图标入口解锁与横屏自定义页布局适配），并可解锁完整小组件商店，适配智能助理（`com.miui.personalassistant`）的小部件选择器和编辑页，同时可选支持 HyperOS 4 平板系统桌面（`com.miui.home`）大图标功能。
+一个基于 **libxposed API 102** 与 **miuix Compose** 的 LSPosed 模块，可在小米平板上启用主题壁纸（`com.android.thememanager`）的完整分类与功能入口，目前支持主题、小部件、壁纸、大图标、动态壁纸等功能解锁，适配智能助理（`com.miui.personalassistant`）的小部件选择器和编辑页，同时 HyperOS 4 平板系统桌面（`com.miui.home`）支持大图标功能。
 
 <img width="3008" height="1880" alt="Screenshot_2026-12-23-14-13-35-534_com android thememanager" src="https://github.com/user-attachments/assets/df481c5b-4311-4cb9-9f5c-f8521f862536" />
 
