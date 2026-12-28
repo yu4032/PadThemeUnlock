@@ -101,7 +101,7 @@ void ld_blog(const char *fmt, ...)
  * allowance before BigIcon is loaded. Keep the normal hook install path and
  * explicitly track any pages that still need locking instead of disabling all
  * BigIcon hooks. A single background worker retries outside the render path. */
-#define PTU_PATCH_CAPACITY 8u
+#define PTU_PATCH_CAPACITY 16u
 static struct ptu_patch_record g_patch_records[PTU_PATCH_CAPACITY];
 static size_t g_patch_count;
 static int g_pin_worker_running;
