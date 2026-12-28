@@ -40,6 +40,16 @@ struct ld_bi_grid_meta {
     uint32_t icon_sz_off;
 };
 
+struct ld_bi_sf_flight_site {
+    uintptr_t entry_va;
+    uintptr_t continue_va;
+    uintptr_t miss_va;
+    uintptr_t post_bl_va;
+    int32_t boundary_fp_off;
+    int32_t info_fp_off;
+    uint32_t info_indir_off;
+};
+
 static inline uint32_t ld_bi_rd32(const uint8_t *p)
 {
     uint32_t v = 0;
@@ -725,6 +735,159 @@ static inline uintptr_t ld_big_icon_find_dock_1x1_branch_site(const uint8_t *tex
     return found;
 }
 
+static inline bool ld_bi_decode_fp_load_x(const uint8_t *text, size_t idx,
+                                          uint32_t expected_rt, int32_t *out_fp_off)
+{
+    if (!text || !out_fp_off || expected_rt > 30u) return false;
+    uint32_t ins = ld_bi_rd32(text + idx);
+    /* Form 1: ldur xRt, [x29, #simm9] */
+    if ((ins & 0xffe00fffu) == (0xf84003a0u | expected_rt)) {
+        int32_t imm9 = (int32_t)((ins >> 12) & 0x1ffu);
+        if (imm9 & 0x100) imm9 -= 0x200;
+        *out_fp_off = imm9;
+        return true;
+    }
+    /* Form 2: movn x17, #u16 ; ldr xRt, [x29, x17] */
+    if (idx >= 4u && ins == (0xf8716ba0u | expected_rt)) {
+        uint32_t prev = ld_bi_rd32(text + idx - 4u);
+        if ((prev & 0xffe0001fu) == 0x92800011u) {
+            uint32_t imm16 = (prev >> 5) & 0xffffu;
+            *out_fp_off = ~(int32_t)imm16;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Dynamically locate both SurfaceFlinger BigIcon flight-image fetch sites:
+ *   - SfAnimIconCapture._buildLayersFromIconInfo (press pre-create)
+ *   - SfWindowAnimImplementor._createIconLayersOnSpot / prepareIconLayers (on-spot)
+ * Fails closed (returns 0) unless exactly 2 verified sites sharing the same
+ * BigIconGetUtil.loadFlightImage BL target are found in .text. */
+static inline int ld_big_icon_find_sf_flight_sites(const uint8_t *text, size_t text_sz,
+                                                   uintptr_t text_va,
+                                                   struct ld_bi_sf_flight_site out[2])
+{
+    if (out) memset(out, 0, sizeof(struct ld_bi_sf_flight_site) * 2u);
+    if (!text || text_sz < 0x100u || !out) return 0;
+
+    int count = 0;
+    int64_t shared_bl_target = -1;
+    for (size_t i = 0x20u; i + 16u <= text_sz; i += 4u) {
+        if (ld_bi_rd32(text + i) != 0x6b16001fu ||       /* cmp  w0, w22 */
+            ld_bi_rd32(text + i + 4u) != 0x910082d0u ||  /* add  x16, x22, #0x20 */
+            ld_bi_rd32(text + i + 8u) != 0x9100c2d1u ||  /* add  x17, x22, #0x30 */
+            ld_bi_rd32(text + i + 12u) != 0x9a911202u) { /* csel x2, x16, x17, ne */
+            continue;
+        }
+        size_t bl_off = i - 4u;
+        int64_t bl_target = ld_bi_bl_target(bl_off, ld_bi_rd32(text + bl_off));
+        if (bl_target < 0 || (size_t)bl_target >= text_sz) continue;
+
+        /* Search backward up to 0x220 bytes for the 6-instruction boundary + size null check. */
+        size_t lo = (bl_off > 0x220u) ? (bl_off - 0x220u) : 8u;
+        if (lo < 8u) lo = 8u;
+        bool matched_entry = false;
+        size_t entry_off = 0, miss_off = 0;
+        for (size_t e = bl_off - 24u; e >= lo; e -= 4u) {
+            uint32_t i0 = ld_bi_rd32(text + e);
+            if (i0 != 0x6b16003fu) { /* cmp w1, w22 */
+                if (e < lo + 4u) break;
+                continue;
+            }
+            uint32_t i1 = ld_bi_rd32(text + e + 4u);
+            uint32_t i2 = ld_bi_rd32(text + e + 8u);
+            uint32_t i3 = ld_bi_rd32(text + e + 12u);
+            uint32_t i4 = ld_bi_rd32(text + e + 16u);
+            uint32_t i5 = ld_bi_rd32(text + e + 20u);
+            if ((i1 & 0xff00001fu) == 0x54000000u && /* b.eq miss1 */
+                i2 == 0xb8463020u &&                 /* ldur w0, [x1, #0x63] */
+                i3 == 0x8b1c8000u &&                 /* add  x0, x0, x28, lsl #32 */
+                i4 == 0x6b16001fu &&                 /* cmp  w0, w22 */
+                (i5 & 0xff00001fu) == 0x54000000u) { /* b.eq miss2 */
+                int32_t imm1 = (int32_t)((i1 >> 5) & 0x7ffffu);
+                if (imm1 & 0x40000) imm1 -= 0x80000;
+                int32_t imm5 = (int32_t)((i5 >> 5) & 0x7ffffu);
+                if (imm5 & 0x40000) imm5 -= 0x80000;
+                int64_t t1 = (int64_t)(e + 4u) + (int64_t)imm1 * 4;
+                int64_t t2 = (int64_t)(e + 20u) + (int64_t)imm5 * 4;
+                if (t1 == t2 && t1 > (int64_t)bl_off && (size_t)t1 < text_sz) {
+                    entry_off = e;
+                    miss_off = (size_t)t1;
+                    matched_entry = true;
+                    break;
+                }
+            }
+            if (e < lo + 4u) break;
+        }
+        if (!matched_entry) continue;
+
+        /* Decode boundary stack slot immediately preceding entry_off. */
+        int32_t boundary_fp_off = 0;
+        if (!ld_bi_decode_fp_load_x(text, entry_off - 4u, 1u, &boundary_fp_off) ||
+            boundary_fp_off >= 0) {
+            continue;
+        }
+
+        /* Decode ShortcutInfoModel load within [bl_off - 24, bl_off - 4]. */
+        int32_t info_fp_off = 0;
+        uint32_t info_indir_off = 0;
+        bool matched_info = false;
+        size_t info_lo = (bl_off >= 24u) ? (bl_off - 24u) : 4u;
+        for (size_t k = bl_off - 4u; k >= info_lo; k -= 4u) {
+            if (ld_bi_decode_fp_load_x(text, k, 1u, &info_fp_off) && info_fp_off < 0) {
+                info_indir_off = 0;
+                matched_info = true;
+                break;
+            }
+            if (k >= 12u && ld_bi_rd32(text + k) == 0x8b1c8021u) { /* add x1, x1, x28, lsl #32 */
+                uint32_t ld_w1 = ld_bi_rd32(text + k - 4u);
+                if ((ld_w1 & 0xffe00fffu) == 0xb8400001u) { /* ldur w1, [x0, #imm9] */
+                    uint32_t indir = (ld_w1 >> 12) & 0x1ffu;
+                    if (indir > 0u && indir < 0x100u) {
+                        size_t m_lo = (k >= 20u) ? (k - 20u) : 4u;
+                        for (size_t m = k - 8u; m >= m_lo; m -= 4u) {
+                            if (ld_bi_decode_fp_load_x(text, m, 0u, &info_fp_off) &&
+                                info_fp_off < 0) {
+                                info_indir_off = indir;
+                                matched_info = true;
+                                break;
+                            }
+                            if (m < m_lo + 4u) break;
+                        }
+                    }
+                }
+            }
+            if (matched_info || k < info_lo + 4u) break;
+        }
+        if (!matched_info) continue;
+
+        if (count >= 2) {
+            memset(out, 0, sizeof(struct ld_bi_sf_flight_site) * 2u);
+            return 0; /* ambiguous: fail closed */
+        }
+        if (count == 0) {
+            shared_bl_target = bl_target;
+        } else if (bl_target != shared_bl_target) {
+            memset(out, 0, sizeof(struct ld_bi_sf_flight_site) * 2u);
+            return 0; /* mismatched loadFlightImage target: fail closed */
+        }
+        out[count].entry_va = text_va + entry_off;
+        out[count].continue_va = text_va + entry_off + 24u;
+        out[count].miss_va = text_va + miss_off;
+        out[count].post_bl_va = text_va + i;
+        out[count].boundary_fp_off = boundary_fp_off;
+        out[count].info_fp_off = info_fp_off;
+        out[count].info_indir_off = info_indir_off;
+        count++;
+    }
+    if (count != 2) {
+        memset(out, 0, sizeof(struct ld_bi_sf_flight_site) * 2u);
+        return 0;
+    }
+    return count;
+}
+
 #ifndef LD_BIG_ICON_UNLOCK_HOST_TEST
 #include "dart_heap.h"
 #include "dart_observer.h"
@@ -745,6 +908,11 @@ static void *g_orig_big_icon_pad_text_builder __attribute__((used));
 static void *g_orig_bi_width_site __attribute__((used));
 static void *g_orig_bi_height_site __attribute__((used));
 static void *g_orig_big_icon_dock_1x1_branch __attribute__((used));
+static struct ld_bi_sf_flight_site g_bi_sf_sites[2] __attribute__((used));
+static void *g_orig_bi_sf_entry[2] __attribute__((used));
+static void *g_orig_bi_sf_post[2] __attribute__((used));
+static volatile uint8_t g_bi_sf_flight_enabled __attribute__((used));
+static uint32_t g_bi_sf_log_count __attribute__((used));
 static uint32_t g_bi_icon_build_sel __attribute__((used));
 static uint32_t g_bi_info_off __attribute__((used));
 static uint32_t g_bi_shrink_pp_off __attribute__((used));
@@ -1133,6 +1301,95 @@ __attribute__((used)) static void ld_observe_bi_height_site(struct ld_dart_conte
 #if defined(__aarch64__)
 LD_DART_ROUTED_OBSERVER(repl_big_icon_width_site, ld_observe_bi_width_site)
 LD_DART_ROUTED_OBSERVER(repl_big_icon_height_site, ld_observe_bi_height_site)
+
+static void ld_observe_bi_sf_entry_idx(struct ld_dart_context *c, int idx)
+{
+    c->reserved = (uintptr_t)g_orig_bi_sf_entry[idx];
+    if (!__atomic_load_n(&g_big_icon_unlock_enabled, __ATOMIC_RELAXED) ||
+        !__atomic_load_n(&g_bi_sf_flight_enabled, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uintptr_t null_obj = (uintptr_t)c->x[22];
+    /* Only intercept when boundary is Dart null (Dock 1x1 simple-mode omits RepaintBoundary). */
+    if ((uint32_t)c->x[1] != (uint32_t)null_obj) return;
+
+    const struct ld_bi_sf_flight_site *s = &g_bi_sf_sites[idx];
+    uintptr_t fp = (uintptr_t)c->x[29];
+    if (fp <= 0x100000u) return;
+
+    uintptr_t slot_val = 0;
+    if (!ld_read_heap((uintptr_t)((intptr_t)fp + (intptr_t)s->info_fp_off),
+                      &slot_val, sizeof slot_val)) {
+        return;
+    }
+    uintptr_t info = slot_val;
+    if (s->info_indir_off > 0u) {
+        if (!(slot_val & 1u) || slot_val <= 0x100000u || slot_val == null_obj) return;
+        info = ld_heap_pointer(c, slot_val, s->info_indir_off);
+    }
+    if (!(info & 1u) || info <= 0x100000u || info == null_obj) return;
+
+    int64_t icon_type = 0, sx = 0, sy = 0, container = 0;
+    if (!ld_read_heap(info + 0x17u, &icon_type, sizeof icon_type) || icon_type != 8) return;
+    if (!ld_read_heap(info + 0x47u, &container, sizeof container) || container != -101) return;
+    if (!ld_read_heap(info + 0x1fu, &sx, sizeof sx) || sx != 1) return;
+    if (!ld_read_heap(info + 0x27u, &sy, sizeof sy) || sy != 1) return;
+
+    /* Route past the boundary/size null checks into stock BigIconGetUtil.loadFlightImage prep. */
+    c->reserved = s->continue_va;
+}
+
+static void ld_observe_bi_sf_post_idx(struct ld_dart_context *c, int idx)
+{
+    c->reserved = (uintptr_t)g_orig_bi_sf_post[idx];
+    if (!__atomic_load_n(&g_bi_sf_flight_enabled, __ATOMIC_ACQUIRE)) return;
+
+    const struct ld_bi_sf_flight_site *s = &g_bi_sf_sites[idx];
+    uintptr_t fp = (uintptr_t)c->x[29];
+    if (fp <= 0x100000u) return;
+
+    uintptr_t boundary = 0;
+    if (!ld_read_heap((uintptr_t)((intptr_t)fp + (intptr_t)s->boundary_fp_off),
+                      &boundary, sizeof boundary)) {
+        return;
+    }
+    uintptr_t null_obj = (uintptr_t)c->x[22];
+    if ((uint32_t)boundary != (uint32_t)null_obj) return;
+
+    uint32_t n = __atomic_fetch_add(&g_bi_sf_log_count, 1u, __ATOMIC_RELAXED);
+    if ((uint32_t)c->x[0] == (uint32_t)null_obj) {
+        /* loadFlightImage returned null with null boundary: jump to stock missing-boundary path
+         * so stock never calls RenderRepaintBoundary.toImage on null. */
+        c->reserved = s->miss_va;
+        if (n < 12u) {
+            ld_blog("bigicon unlock: SF flight[%d] miss (img=null) -> stock fallback", idx);
+        }
+    } else if (n < 12u) {
+        ld_blog("bigicon unlock: SF flight[%d] HIT img=0x%lx", idx, (unsigned long)c->x[0]);
+    }
+}
+
+__attribute__((used)) static void ld_observe_bi_sf_entry_0(struct ld_dart_context *c)
+{
+    ld_observe_bi_sf_entry_idx(c, 0);
+}
+__attribute__((used)) static void ld_observe_bi_sf_entry_1(struct ld_dart_context *c)
+{
+    ld_observe_bi_sf_entry_idx(c, 1);
+}
+__attribute__((used)) static void ld_observe_bi_sf_post_0(struct ld_dart_context *c)
+{
+    ld_observe_bi_sf_post_idx(c, 0);
+}
+__attribute__((used)) static void ld_observe_bi_sf_post_1(struct ld_dart_context *c)
+{
+    ld_observe_bi_sf_post_idx(c, 1);
+}
+
+LD_DART_ROUTED_OBSERVER(repl_bi_sf_entry_0, ld_observe_bi_sf_entry_0)
+LD_DART_ROUTED_OBSERVER(repl_bi_sf_entry_1, ld_observe_bi_sf_entry_1)
+LD_DART_ROUTED_OBSERVER(repl_bi_sf_post_0, ld_observe_bi_sf_post_0)
+LD_DART_ROUTED_OBSERVER(repl_bi_sf_post_1, ld_observe_bi_sf_post_1)
 #endif
 
 static int ld_big_icon_read_conf_file(const char *path, struct ld_big_icon_conf *out)
@@ -1331,6 +1588,9 @@ static void ld_big_icon_unlock_install(const struct native_api *api, const char 
                     scan_text, text_sz, text_va, info_off);
                 uintptr_t dock_1x1_site = ld_big_icon_find_dock_1x1_branch_site(
                     scan_text, text_sz, text_va);
+                struct ld_bi_sf_flight_site sf_sites[2];
+                int sf_count = ld_big_icon_find_sf_flight_sites(
+                    scan_text, text_sz, text_va, sf_sites);
                 ld_bi_unmap_clean_seg(&clean_text);
                 /* Resolve all candidates before mutating Dart text. Keep the
                  * paired width/height eligibility check independent of quota. */
@@ -1424,13 +1684,58 @@ static void ld_big_icon_unlock_install(const struct native_api *api, const char 
                             (unsigned long)width_site, (unsigned long)height_site, src);
                 }
 
+                int rc_dock_1x1 = -1;
                 if (sites[BI_DOCK_1X1]) {
-                    int rc = install_resident_hook(api, dock_1x1_site, (void *)repl_big_icon_dock_1x1_branch,
-                                                (void **)&g_orig_big_icon_dock_1x1_branch);
+                    rc_dock_1x1 = install_resident_hook(api, dock_1x1_site,
+                                                        (void *)repl_big_icon_dock_1x1_branch,
+                                                        (void **)&g_orig_big_icon_dock_1x1_branch);
                     ld_blog("bigicon unlock: Dart Dock 1x1 branch off=0x%lx rc=%d src=%s",
-                            (unsigned long)(dock_1x1_site - dart.elf_base), rc, src);
+                            (unsigned long)(dock_1x1_site - dart.elf_base), rc_dock_1x1, src);
                 } else {
                     ld_blog("bigicon unlock: Dart Dock 1x1 branch not resolved src=%s", src);
+                }
+
+                if (rc_dock_1x1 == 0 && sf_count == 2 &&
+                    executable_range(sf_sites[0].entry_va, 16) &&
+                    executable_range(sf_sites[0].post_bl_va, 16) &&
+                    executable_range(sf_sites[1].entry_va, 16) &&
+                    executable_range(sf_sites[1].post_bl_va, 16)) {
+                    g_bi_sf_sites[0] = sf_sites[0];
+                    g_bi_sf_sites[1] = sf_sites[1];
+                    /* Install post-BL safety checks first, then entry routers. */
+                    int rc_p0 = install_resident_hook(api, sf_sites[0].post_bl_va,
+                                                      (void *)repl_bi_sf_post_0,
+                                                      (void **)&g_orig_bi_sf_post[0]);
+                    int rc_p1 = install_resident_hook(api, sf_sites[1].post_bl_va,
+                                                      (void *)repl_bi_sf_post_1,
+                                                      (void **)&g_orig_bi_sf_post[1]);
+                    int rc_e0 = (rc_p0 == 0 && rc_p1 == 0)
+                        ? install_resident_hook(api, sf_sites[0].entry_va,
+                                                (void *)repl_bi_sf_entry_0,
+                                                (void **)&g_orig_bi_sf_entry[0])
+                        : -1;
+                    int rc_e1 = (rc_p0 == 0 && rc_p1 == 0 && rc_e0 == 0)
+                        ? install_resident_hook(api, sf_sites[1].entry_va,
+                                                (void *)repl_bi_sf_entry_1,
+                                                (void **)&g_orig_bi_sf_entry[1])
+                        : -1;
+                    if (rc_p0 == 0 && rc_p1 == 0 && rc_e0 == 0 && rc_e1 == 0) {
+                        __atomic_store_n(&g_bi_sf_flight_enabled, 1u, __ATOMIC_RELEASE);
+                    }
+                    ld_blog("bigicon unlock: SF flight hooks [0]=(e=0x%lx p=0x%lx bfp=%d ifp=%d ind=0x%x rc=%d/%d) "
+                            "[1]=(e=0x%lx p=0x%lx bfp=%d ifp=%d ind=0x%x rc=%d/%d) active=%d src=%s",
+                            (unsigned long)(sf_sites[0].entry_va - dart.elf_base),
+                            (unsigned long)(sf_sites[0].post_bl_va - dart.elf_base),
+                            sf_sites[0].boundary_fp_off, sf_sites[0].info_fp_off, sf_sites[0].info_indir_off,
+                            rc_e0, rc_p0,
+                            (unsigned long)(sf_sites[1].entry_va - dart.elf_base),
+                            (unsigned long)(sf_sites[1].post_bl_va - dart.elf_base),
+                            sf_sites[1].boundary_fp_off, sf_sites[1].info_fp_off, sf_sites[1].info_indir_off,
+                            rc_e1, rc_p1,
+                            (int)__atomic_load_n(&g_bi_sf_flight_enabled, __ATOMIC_RELAXED), src);
+                } else {
+                    ld_blog("bigicon unlock: SF flight hooks skipped (dock_rc=%d sf_count=%d) src=%s",
+                            rc_dock_1x1, sf_count, src);
                 }
             }
         }
