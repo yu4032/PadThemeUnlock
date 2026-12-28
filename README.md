@@ -23,12 +23,6 @@
 ./gradlew testDebugUnitTest assembleRelease
 ```
 
-可选运行宿主机 C 单元测试：
-
-```bash
-cc -std=gnu11 -Wall -Wextra -Werror -Iapp/src/main/cpp app/src/test/cpp/big_icon_unlock_test.c -lm -o /tmp/bi_test && /tmp/bi_test
-```
-
 产物路径：`app/build/outputs/apk/release/app-release.apk`  
 
 ## 声明
