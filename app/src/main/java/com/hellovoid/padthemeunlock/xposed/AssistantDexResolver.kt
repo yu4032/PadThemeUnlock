@@ -46,6 +46,28 @@ internal class AssistantDexResolver(
         return hostCheck.getMethodInstance(classLoader) to phoneCheck.getMethodInstance(classLoader)
     }
 
+    fun displayCardTransform(): Pair<Method, Method> {
+        val transform = findUnique(
+            "display card transform",
+            MethodMatcher.create()
+                .modifiers(Modifier.STATIC)
+                .paramTypes(List::class.java, Boolean::class.javaPrimitiveType!!)
+                .usingStrings("cardContentList", "expandContent", "parse styles failed"),
+        )
+        val padChecks = dex.findMethod(
+            FindMethod.create().searchInMethod(transform.invokes).matcher(
+                MethodMatcher.create()
+                    .modifiers(Modifier.STATIC)
+                    .paramCount(0)
+                    .returnType("boolean")
+                    .addUsingField(FieldMatcher.create().name("PAD")),
+            ),
+        )
+        val padCheck = padChecks.singleOrNull()
+            ?: error("display card transform pad predicate matched ${padChecks.size} methods")
+        return transform.getMethodInstance(classLoader) to padCheck.getMethodInstance(classLoader)
+    }
+
     fun editorWidgetLoader(): Method = findUnique(
         "editor widget loader",
         MethodMatcher.create()
