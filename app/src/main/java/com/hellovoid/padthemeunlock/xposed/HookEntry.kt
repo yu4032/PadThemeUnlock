@@ -43,6 +43,8 @@ class HookEntry : XposedModule() {
         private const val STATE_AST_ENV_METHOD = "assistantEnvironmentMethod"
         private const val STATE_AST_CHECK_HOSTS = "assistantCheckHostsMethod"
         private const val STATE_AST_IS_PHONE = "assistantIsPhoneMethod"
+        private const val STATE_AST_DISPLAY_TRANSFORM = "assistantDisplayTransformMethod"
+        private const val STATE_AST_IS_PAD = "assistantIsPadMethod"
     }
 
     private var processName: String = ""
@@ -72,6 +74,8 @@ class HookEntry : XposedModule() {
     private var assistantEnvironmentMethod: Method? = null
     private var assistantCheckHostsMethod: Method? = null
     private var assistantIsPhoneMethod: Method? = null
+    private var assistantDisplayTransformMethod: Method? = null
+    private var assistantIsPadMethod: Method? = null
 
     private var installedTargetLoaded = AtomicBoolean(false)
     private var installedTargetReady = AtomicBoolean(false)
@@ -183,6 +187,8 @@ class HookEntry : XposedModule() {
         state[STATE_AST_ENV_METHOD] = assistantEnvironmentMethod
         state[STATE_AST_CHECK_HOSTS] = assistantCheckHostsMethod
         state[STATE_AST_IS_PHONE] = assistantIsPhoneMethod
+        state[STATE_AST_DISPLAY_TRANSFORM] = assistantDisplayTransformMethod
+        state[STATE_AST_IS_PAD] = assistantIsPadMethod
         param.setSavedInstanceState(state)
         log(Log.INFO, TAG, "onHotReloading accepted (process=$processName, pkg=$activePackage)")
         return true
@@ -212,6 +218,8 @@ class HookEntry : XposedModule() {
             assistantEnvironmentMethod = state[STATE_AST_ENV_METHOD] as? Method
             assistantCheckHostsMethod = state[STATE_AST_CHECK_HOSTS] as? Method
             assistantIsPhoneMethod = state[STATE_AST_IS_PHONE] as? Method
+            assistantDisplayTransformMethod = state[STATE_AST_DISPLAY_TRANSFORM] as? Method
+            assistantIsPadMethod = state[STATE_AST_IS_PAD] as? Method
         }
 
         if (activePackage == null) {
@@ -497,7 +505,9 @@ class HookEntry : XposedModule() {
         val cachedComplete = assistantEditorWidgetLoader != null &&
             assistantEnvironmentMethod != null &&
             assistantCheckHostsMethod != null &&
-            assistantIsPhoneMethod != null
+            assistantIsPhoneMethod != null &&
+            assistantDisplayTransformMethod != null &&
+            assistantIsPadMethod != null
 
         if (!cachedComplete) {
             runCatching {
@@ -519,6 +529,15 @@ class HookEntry : XposedModule() {
                             assistantIsPhoneMethod = isPhone
                         }.onFailure {
                             log(Log.WARN, TAG, "assistant widget host capability resolve failed: ${it.message}")
+                        }
+                    }
+                    if (assistantDisplayTransformMethod == null || assistantIsPadMethod == null) {
+                        runCatching {
+                            val (transform, isPad) = resolver.displayCardTransform()
+                            assistantDisplayTransformMethod = transform
+                            assistantIsPadMethod = isPad
+                        }.onFailure {
+                            log(Log.WARN, TAG, "assistant display card transform resolve failed: ${it.message}")
                         }
                     }
                 }
@@ -545,6 +564,14 @@ class HookEntry : XposedModule() {
             installAssistantHook("widget host capability") {
                 hookAssistantWidgetHostCapability(checkHosts, isPhone, registry)
                 "$checkHosts -> $isPhone"
+            }
+        }
+        val displayTransform = assistantDisplayTransformMethod
+        val isPad = assistantIsPadMethod
+        if (displayTransform != null && isPad != null) {
+            installAssistantHook("display card transform") {
+                hookAssistantDisplayCardTransform(classLoader, displayTransform, isPad, registry)
+                "$displayTransform -> $isPad"
             }
         }
     }
@@ -599,6 +626,55 @@ class HookEntry : XposedModule() {
             } finally {
                 if (!alreadyChecking) checkingHosts.remove()
             }
+        }
+    }
+
+    private fun hookAssistantDisplayCardTransform(
+        classLoader: ClassLoader,
+        transform: Method,
+        isPad: Method,
+        registry: HookRegistry,
+    ) {
+        val usePhoneCards = ThreadLocal<Boolean>()
+        val runAsPhoneCards: (io.github.libxposed.api.XposedInterface.Chain) -> Any? = { chain ->
+            if (!enabledFlag.get()) {
+                chain.proceed()
+            } else {
+                val alreadyActive = usePhoneCards.get() == true
+                usePhoneCards.set(true)
+                try {
+                    chain.proceed()
+                } finally {
+                    if (!alreadyActive) usePhoneCards.remove()
+                }
+            }
+        }
+        registry.installOrReplace("assistant.display_card.is_pad", isPad) { chain ->
+            if (enabledFlag.get() && usePhoneCards.get() == true) false else chain.proceed()
+        }
+        registry.installOrReplace("assistant.display_card.transform", transform, runAsPhoneCards)
+
+        runCatching {
+            val pagingListClass = classLoader.loadClass(
+                "com.miui.personalassistant.picker.core.page.BasicPagingListFragment",
+            )
+            val acquireLayoutManager = pagingListClass.getDeclaredMethod(
+                "acquireLayoutManager",
+                Int::class.javaPrimitiveType,
+            )
+            registry.installOrReplace(
+                "assistant.paging_list.acquire_layout_manager",
+                acquireLayoutManager,
+                runAsPhoneCards,
+            )
+            val tryUpdateMargins = pagingListClass.getDeclaredMethod("tryUpdateItemMarginsInPad")
+            registry.installOrReplace(
+                "assistant.paging_list.try_update_margins",
+                tryUpdateMargins,
+                runAsPhoneCards,
+            )
+        }.onFailure {
+            log(Log.WARN, TAG, "assistant paging list layout hook unavailable: ${it.message}")
         }
     }
 
