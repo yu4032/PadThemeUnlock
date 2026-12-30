@@ -12,7 +12,7 @@
 2. 打开 **LSPosed 管理器** 启用「平板主题商店解锁」，勾选 `com.android.thememanager`、`com.miui.personalassistant`、`com.android.providers.downloads` 三个作用域，以避免小部件适配异常或资源下载失败；如需启用 HyperOS 4 平板桌面大图标，请额外勾选可选作用域 `com.miui.home`。
 3. 打开模块界面，确认显示「模块已激活」与「RemotePreferences 已就绪」。
 4. 主题壁纸、智能助理与下载管理支持 LSPosed API 102 实时配置同步与自动热重载。
-5. HyperOS 4 平板桌面大图标（`com.miui.home`）通过 LSPosed `native_init` 注入 Native 模块实现，修改大图标开关需要 Root 权限写入配置，并在模块内点击「重启系统桌面」后生效；该功能仅在 HyperOS 4 系统桌面 `RELEASE-8.01.03.1383` 上验证生效。
+5. HyperOS 4 平板桌面大图标（`com.miui.home`）通过 LSPosed `native_init` 注入 Native 模块实现，修改大图标开关需要 Root 权限写入配置，并在模块内点击「重启系统桌面」后生效；大图标具名函数、匿名闭包、Dock 动画 Hook 与结构体字段偏移均通过 `.gnu_debugdata` 符号表与 Dart AOT `InstructionsTable` 动态解析，已在 HyperOS 4 系统桌面 `8.01.02.8604`、`8.01.02.9261` 及 `8.01.03.308` ～ `8.01.03.1675` 共 9 个版本上验证通过。
 
 
 ## 构建

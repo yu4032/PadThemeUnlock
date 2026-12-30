@@ -318,15 +318,16 @@ static void test_pad_text_builder_resolver(void)
     assert(ld_big_icon_find_pad_text_builder_fn(text, sizeof text, text_va, &shrink) == 0);
 }
 
-static void write_width_and_meta(uint8_t *text, size_t w_base, size_t get_item_sz,
-                                 size_t get_grid, size_t rx_val)
+static void write_width_and_meta_ex(uint8_t *text, size_t w_base, size_t get_item_sz,
+                                    size_t get_grid, size_t rx_val,
+                                    uint32_t info_off, uint32_t width_field_off)
 {
     put32(text, w_base + 0x00u, 0xa9bf79fdu);
     put32(text, w_base + 0x04u, 0xaa0f03fdu);
     put32(text, w_base + 0x08u, 0xd10081efu);
     put32(text, w_base + 0x0cu, 0xaa0103e4u);
     put32(text, w_base + 0x10u, 0xf81f83a1u);
-    put32(text, w_base + 0x14u, 0xd2802b71u);
+    put32(text, w_base + 0x14u, 0xd2800011u | ((info_off & 0xffffu) << 5));
     put32(text, w_base + 0x18u, 0xb8716880u);
     put32(text, w_base + 0x1cu, 0x8b1c8000u);
     put32(text, w_base + 0x20u, 0xf841f002u);
@@ -338,6 +339,17 @@ static void write_width_and_meta(uint8_t *text, size_t w_base, size_t get_item_s
     put32(text, w_base + 0x6cu, 0x8b1c8021u);
     put32(text, w_base + 0x70u, 0xf85f83a0u);
     put32(text, w_base + 0x74u, 0xf81f03a1u);
+    size_t wf_pos = w_base + 0x78u;
+    if (width_field_off < 0x100u) {
+        put32(text, wf_pos, 0xb8400002u | ((width_field_off & 0x1ffu) << 12));
+        wf_pos += 4u;
+    } else {
+        put32(text, wf_pos, 0xd2800011u | ((width_field_off & 0xffffu) << 5));
+        put32(text, wf_pos + 4u, 0xb8716802u);
+        wf_pos += 8u;
+    }
+    put32(text, wf_pos, 0x8b1c8042u);
+    put32(text, wf_pos + 4u, 0xf9402370u);
 
     put32(text, get_item_sz + 0xbcu, enc_bl(get_item_sz + 0xbcu, get_grid));
     put32(text, get_item_sz + 0xc8u, 0xfc42b001u); /* cell_w = 0x2b */
@@ -363,25 +375,45 @@ static void write_width_and_meta(uint8_t *text, size_t w_base, size_t get_item_s
     put32(text, rx_val + 0x40u, 0x8b1c8000u);
 }
 
-static void write_height_fn(uint8_t *text, size_t h_base)
+static void write_width_and_meta(uint8_t *text, size_t w_base, size_t get_item_sz,
+                                 size_t get_grid, size_t rx_val)
+{
+    write_width_and_meta_ex(text, w_base, get_item_sz, get_grid, rx_val, 0x15bu, 0xcfu);
+}
+
+static void write_height_fn_ex(uint8_t *text, size_t h_base, uint32_t info_off,
+                               uint32_t height_field_off, size_t fsub_off)
 {
     put32(text, h_base + 0x00u, 0xa9bf79fdu);
     put32(text, h_base + 0x04u, 0xaa0f03fdu);
     put32(text, h_base + 0x08u, 0xd10061efu);
     put32(text, h_base + 0x0cu, 0xaa0103e4u);
     put32(text, h_base + 0x10u, 0xf81f83a1u);
-    put32(text, h_base + 0x14u, 0xd2802b71u);
+    put32(text, h_base + 0x14u, 0xd2800011u | ((info_off & 0xffffu) << 5));
     put32(text, h_base + 0x18u, 0xb8716880u);
     put32(text, h_base + 0x1cu, 0x8b1c8000u);
     put32(text, h_base + 0x20u, 0xf841f002u);
     put32(text, h_base + 0x24u, 0xf8427003u);
     put32(text, h_base + 0x28u, 0x937f7840u);
     put32(text, h_base + 0x2cu, 0xeb80045fu);
-    put32(text, h_base + 0xdcu, 0x1e603822u);
-    put32(text, h_base + 0xe0u, 0xf85f83a1u);
-    put32(text, h_base + 0xe4u, 0xb84d3022u);
-    put32(text, h_base + 0xe8u, 0x8b1c8042u);
-    put32(text, h_base + 0xecu, 0xf9402370u);
+    put32(text, h_base + fsub_off, 0x1e603822u);
+    put32(text, h_base + fsub_off + 0x04u, 0xf85f83a1u);
+    size_t hf_pos = h_base + fsub_off + 0x08u;
+    if (height_field_off < 0x100u) {
+        put32(text, hf_pos, 0xb8400022u | ((height_field_off & 0x1ffu) << 12));
+        hf_pos += 4u;
+    } else {
+        put32(text, hf_pos, 0xd2800011u | ((height_field_off & 0xffffu) << 5));
+        put32(text, hf_pos + 4u, 0xb8716822u);
+        hf_pos += 8u;
+    }
+    put32(text, hf_pos, 0x8b1c8042u);
+    put32(text, hf_pos + 4u, 0xf9402370u);
+}
+
+static void write_height_fn(uint8_t *text, size_t h_base)
+{
+    write_height_fn_ex(text, h_base, 0x15bu, 0xd3u, 0xdcu);
 }
 
 static void test_width_height_resolvers(void)
@@ -391,10 +423,12 @@ static void test_width_height_resolvers(void)
     const uintptr_t text_va = 0x926940;
     struct ld_bi_grid_meta m;
     memset(&m, 0, sizeof m);
+    uint32_t wf = 0, hf = 0;
 
     write_width_and_meta(text, 0x100, 0x400, 0x900, 0xb00);
-    assert(ld_big_icon_find_width_site(text, sizeof text, text_va, 0x15b, &m) == text_va + 0x168);
-    assert(ld_big_icon_find_width_site(text, sizeof text, text_va, 0x143, &m) == 0);
+    assert(ld_big_icon_find_width_site(text, sizeof text, text_va, 0x15b, &m, &wf) == text_va + 0x168);
+    assert(wf == 0xcf);
+    assert(ld_big_icon_find_width_site(text, sizeof text, text_va, 0x143, &m, &wf) == 0);
     assert(m.grid_ctrl_thr_off == 0x2fe8);
     assert(m.rx_grid_off == 0x2f);
     assert(m.rx_val_off == 0x13);
@@ -404,10 +438,30 @@ static void test_width_height_resolvers(void)
     assert(m.icon_sz_off == 0x17);
 
     write_height_fn(text, 0xd00);
-    assert(ld_big_icon_find_height_site(text, sizeof text, text_va, 0x15b) == text_va + 0xde0);
-    assert(ld_big_icon_find_height_site(text, sizeof text, text_va, 0x143) == 0);
+    assert(ld_big_icon_find_height_site(text, sizeof text, text_va, 0x15b, &hf) == text_va + 0xde0);
+    assert(hf == 0xd3);
+    assert(ld_big_icon_find_height_site(text, sizeof text, text_va, 0x143, &hf) == 0);
     write_height_fn(text, 0x1100);
-    assert(ld_big_icon_find_height_site(text, sizeof text, text_va, 0x15b) == 0);
+    assert(ld_big_icon_find_height_site(text, sizeof text, text_va, 0x15b, &hf) == 0);
+
+    /* Shifted field offsets (8.01.03.1675: info=0x17f, wf=0xef, hf=0xf3) and >0xff movz+ldr form. */
+    memset(text, 0, sizeof text);
+    wf = hf = 0;
+    write_width_and_meta_ex(text, 0x100, 0x400, 0x900, 0xb00, 0x17fu, 0xefu);
+    write_height_fn_ex(text, 0xd00, 0x17fu, 0xf3u, 0xe8u);
+    assert(ld_big_icon_find_width_site(text, sizeof text, text_va, 0x17f, &m, &wf) == text_va + 0x168);
+    assert(wf == 0xef);
+    assert(ld_big_icon_find_height_site(text, sizeof text, text_va, 0x17f, &hf) == text_va + 0xdec);
+    assert(hf == 0xf3);
+
+    memset(text, 0, sizeof text);
+    wf = hf = 0;
+    write_width_and_meta_ex(text, 0x100, 0x400, 0x900, 0xb00, 0x19bu, 0x113u);
+    write_height_fn_ex(text, 0xd00, 0x19bu, 0x117u, 0xdcu);
+    assert(ld_big_icon_find_width_site(text, sizeof text, text_va, 0x19b, &m, &wf) == text_va + 0x168);
+    assert(wf == 0x113);
+    assert(ld_big_icon_find_height_site(text, sizeof text, text_va, 0x19b, &hf) == text_va + 0xde0);
+    assert(hf == 0x117);
 }
 
 /* File-backed MAP_PRIVATE executable pages reproduce the actual failure;
@@ -531,15 +585,16 @@ static void test_grid_meta_rejects_inline_hook_and_clean_disk_scan(void)
 
     /* Case 1: Inline-hooked prologue must fail closed instead of mis-reading 0x2500. */
     struct ld_bi_grid_meta m;
+    uint32_t wf = 0;
     memset(&m, 0, sizeof m);
     memcpy(text + get_grid, kTrampoline, sizeof kTrampoline);
-    assert(ld_big_icon_find_width_site(text, sizeof text, text_va, 0x15b, &m) == 0);
+    assert(ld_big_icon_find_width_site(text, sizeof text, text_va, 0x15b, &m, &wf) == 0);
 
     /* Case 2: Clean prologue present but primary thr load missing before branch -> fail closed. */
     memset(text, 0, sizeof text);
     write_width_and_meta(text, 0x100, 0x400, get_grid, 0xb00);
     put32(text, get_grid + 0x0cu, 0xd503201fu); /* nop */
-    assert(ld_big_icon_find_width_site(text, sizeof text, text_va, 0x15b, &m) == 0);
+    assert(ld_big_icon_find_width_site(text, sizeof text, text_va, 0x15b, &m, &wf) == 0);
 
     /* Case 3: Clean on-disk mapping beats live MAP_PRIVATE COW inline hook
      * even when disk_off is unaligned within a page (p_offset != p_vaddr). */
@@ -569,14 +624,15 @@ static void test_grid_meta_rejects_inline_hook_and_clean_disk_scan(void)
     assert(live_map != MAP_FAILED);
     uint8_t *live_text = live_map + (disk_off - page);
     memcpy(live_text + get_grid, kTrampoline, sizeof kTrampoline);
-    assert(ld_big_icon_find_width_site(live_text, sizeof text, text_va, 0x15b, &m) == 0);
+    assert(ld_big_icon_find_width_site(live_text, sizeof text, text_va, 0x15b, &m, &wf) == 0);
 
     /* Mapping clean bytes from disk resolves exact site and true 0x2fe8 offset. */
     struct ld_bi_clean_seg clean = {0};
     assert(ld_bi_map_clean_fd(fd, file_sz, disk_off, sizeof text, page, &clean));
     memset(&m, 0, sizeof m);
-    assert(ld_big_icon_find_width_site(clean.bytes, clean.size, text_va, 0x15b, &m) == text_va + 0x168);
+    assert(ld_big_icon_find_width_site(clean.bytes, clean.size, text_va, 0x15b, &m, &wf) == text_va + 0x168);
     assert(m.grid_ctrl_thr_off == 0x2fe8);
+    assert(wf == 0xcf);
 
     ld_bi_unmap_clean_seg(&clean);
     assert(munmap(live_map, live_map_len) == 0);
@@ -703,6 +759,21 @@ static void test_sf_flight_sites_resolver(void)
     assert(ld_big_icon_find_sf_flight_sites(text, sizeof text, text_va, sites) == 0);
 }
 
+static void test_symbol_table_helpers(void)
+{
+    /* Rust v0 path matcher ignores crate hash and supports inherent-impl 'M'. */
+    assert(ld_bi_rust_v0_match_path(
+        "_RNvMNtNtNtCs5DYWEPpWYWd_12app_launcher8launcher5utils14big_icon_utilsNtB2_12BigIconUtils25is_support_big_icon_inner",
+        "12app_launcher8launcher5utils14big_icon_utilsNtB2_12BigIconUtils25is_support_big_icon_inner"));
+    assert(ld_bi_rust_v0_match_path(
+        "_RNvMNtNtNtCsAbCd1234EfGh_12app_launcher8launcher5utils14big_icon_utilsNtB2_12BigIconUtils25is_support_big_icon_inner",
+        "12app_launcher8launcher5utils14big_icon_utilsNtB2_12BigIconUtils25is_support_big_icon_inner"));
+    assert(!ld_bi_rust_v0_match_path(
+        "_RNvMNtNtNtCs5DYWEPpWYWd_12app_launcher8launcher5utils14big_icon_utilsNtB2_12BigIconUtils25other_fn",
+        "12app_launcher8launcher5utils14big_icon_utilsNtB2_12BigIconUtils25is_support_big_icon_inner"));
+    assert(!ld_bi_rust_v0_match_path("BigIconUtils.isSupportBigIcon", "BigIconUtils.isSupportBigIcon"));
+}
+
 int main(void)
 {
     test_hook_page_pin();
@@ -718,6 +789,7 @@ int main(void)
     test_grid_meta_rejects_inline_hook_and_clean_disk_scan();
     test_dock_1x1_branch_resolver();
     test_sf_flight_sites_resolver();
+    test_symbol_table_helpers();
     printf("PASS big_icon_unlock_test\n");
     return 0;
 }
