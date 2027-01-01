@@ -45,6 +45,8 @@ import com.hellovoid.padthemeunlock.config.BigIconConfigPublisher
 import com.hellovoid.padthemeunlock.config.BigIconMemlockBootReceiver
 import com.hellovoid.padthemeunlock.config.ModuleConfig
 import com.hellovoid.padthemeunlock.service.XposedServiceHolder
+import com.hellovoid.padthemeunlock.xposed.OrientationPolicy
+import com.hellovoid.padthemeunlock.xposed.ThemeManifestScanner
 import io.github.libxposed.service.HookedTarget
 import io.github.libxposed.service.XposedService
 import kotlinx.coroutines.Dispatchers
@@ -690,12 +692,34 @@ private fun showToast(context: Context, message: String) {
 
 private fun openThemeStoreHome(context: Context) {
     runCatching {
+        val enabled = runCatching {
+            XposedServiceHolder.getPreferences(context).first.getBoolean(ModuleConfig.KEY_ENABLED, true)
+        }.getOrDefault(true)
+        val catalog = if (enabled) ThemeManifestScanner.scan(context) else null
+        val targetClass = catalog?.homeActivityName
+            ?: context.packageManager.getLaunchIntentForPackage(ModuleConfig.TARGET_PACKAGE)?.component?.className
+            ?: "${ModuleConfig.TARGET_PACKAGE}.ThemeResourceTabActivity"
+        val stub = if (enabled && catalog != null) {
+            val targetInfo = runCatching {
+                context.packageManager.getActivityInfo(ComponentName(ModuleConfig.TARGET_PACKAGE, targetClass), 0)
+            }.getOrNull()
+            if (targetInfo != null && OrientationPolicy.rewriteRequestedOrientation(targetInfo.screenOrientation) != null) {
+                catalog.exportedStubs.pick(isTranslucent = false)
+            } else {
+                null
+            }
+        } else {
+            null
+        }
         val intent = Intent().apply {
-            component = ComponentName(
-                ModuleConfig.TARGET_PACKAGE,
-                "${ModuleConfig.TARGET_PACKAGE}.ThemeResourceTabActivity",
-            )
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (stub != null) {
+                component = ComponentName(ModuleConfig.TARGET_PACKAGE, stub)
+                putExtra(OrientationPolicy.EXTRA_PROXY_TARGET, targetClass)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            } else {
+                component = ComponentName(ModuleConfig.TARGET_PACKAGE, targetClass)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         }
         context.startActivity(intent)
     }.onFailure {

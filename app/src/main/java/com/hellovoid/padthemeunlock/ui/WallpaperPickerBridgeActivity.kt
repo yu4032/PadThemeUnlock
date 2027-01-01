@@ -8,6 +8,7 @@ import android.os.Bundle
 import com.hellovoid.padthemeunlock.config.ModuleConfig
 import com.hellovoid.padthemeunlock.service.XposedServiceHolder
 import com.hellovoid.padthemeunlock.xposed.OrientationPolicy
+import com.hellovoid.padthemeunlock.xposed.ThemeManifestScanner
 
 /**
  * Translucent bridge Activity that translates tablet-only wallpaper picker/settings
@@ -63,12 +64,9 @@ class WallpaperPickerBridgeActivity : Activity() {
         if (OrientationPolicy.rewriteRequestedOrientation(resolved.screenOrientation) == null) {
             return base
         }
-        val stub = OrientationPolicy.resolveProxyStub(resolved.name) ?: return base
-        val stubExists = runCatching {
-            packageManager.getActivityInfo(ComponentName(ModuleConfig.TARGET_PACKAGE, stub), 0)
-            true
-        }.getOrDefault(false)
-        if (!stubExists) return base
+        val catalog = ThemeManifestScanner.scan(this) ?: return base
+        val isTranslucent = ThemeManifestScanner.isActivityTranslucent(this, resolved.themeResource)
+        val stub = catalog.exportedStubs.pick(isTranslucent) ?: return base
         return base.apply {
             putExtra(OrientationPolicy.EXTRA_PROXY_TARGET, resolved.name)
             component = ComponentName(ModuleConfig.TARGET_PACKAGE, stub)
